@@ -96,7 +96,7 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   doc["frontButtonRight"] = frontButtonRight;
   // Font family and size — both use dynamic getter/setters in SettingsList (the
   // option lists depend on the SD font registry), so the generic loop skips them.
-  doc["fontFamily"] = STORED_NOTOSANS;
+  doc["fontFamily"] = fontFamily;
   doc["fontSize"] = fontPointSize;
   // SD card font family name — not in SettingsList, save manually
   if (sdFontFamilyName[0] != '\0') {
@@ -113,7 +113,20 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   // display-index mapping and is skipped by the generic persistence loop.
   doc["longPressMenuFunction"] = longPressMenuFunction;
   doc["shortPwrBtn"] = shortPwrBtn;
+  doc["longPwrBtn"] = longPwrBtn;
   doc["doublePwrBtn"] = doublePwrBtn;
+  doc["btnUpShort"] = btnUpShort;
+  doc["btnUpLong"] = btnUpLong;
+  doc["btnDownShort"] = btnDownShort;
+  doc["btnDownLong"] = btnDownLong;
+  doc["btnBackShort"] = btnBackShort;
+  doc["btnBackLong"] = btnBackLong;
+  doc["btnConfirmShort"] = btnConfirmShort;
+  doc["btnConfirmLong"] = btnConfirmLong;
+  doc["btnLeftShort"] = btnLeftShort;
+  doc["btnLeftLong"] = btnLeftLong;
+  doc["btnRightShort"] = btnRightShort;
+  doc["btnRightLong"] = btnRightLong;
 
   // Language -- managed by LanguageSelectActivity, not in SettingsList.
   // Stored as ISO code string ("EN", "DE", ...) for stability across enum reorders.
@@ -264,13 +277,29 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   fontPointSize = storedFontSize;
 
   // Font family — uses dynamic getter/setter in SettingsList so the generic loop skips it.
-  const uint8_t storedFontFamily = doc["fontFamily"] | STORED_NOTOSANS;
-  fontFamily = NOTOSANS;
+  fontFamily = clamp(doc["fontFamily"] | static_cast<uint8_t>(LIBRON), static_cast<uint8_t>(FONT_FAMILY_COUNT),
+                     static_cast<uint8_t>(LIBRON));
   // These controls use board-specific display-index mappings and are skipped by
   // the generic settings loop. Persisted action IDs remain stable across boards.
   longPressMenuFunction = clamp(doc["longPressMenuFunction"] | (uint8_t)LP_MENU_DISABLED,
                                 (uint8_t)LONG_PRESS_MENU_FUNCTION_COUNT, (uint8_t)LP_MENU_DISABLED);
-  shortPwrBtn = clamp(doc["shortPwrBtn"] | (uint8_t)IGNORE, (uint8_t)SHORT_PWRBTN_COUNT, (uint8_t)IGNORE);
+  shortPwrBtn = clamp(doc["shortPwrBtn"] | (uint8_t)SLEEP, (uint8_t)SHORT_PWRBTN_COUNT, (uint8_t)SLEEP);
+  longPwrBtn = clamp(doc["longPwrBtn"] | (uint8_t)BTN_SLEEP, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_SLEEP);
+  btnUpShort = clamp(doc["btnUpShort"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnUpLong = clamp(doc["btnUpLong"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnDownShort = clamp(doc["btnDownShort"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnDownLong = clamp(doc["btnDownLong"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnBackShort = clamp(doc["btnBackShort"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnBackLong = clamp(doc["btnBackLong"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnConfirmShort =
+      clamp(doc["btnConfirmShort"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnConfirmLong =
+      clamp(doc["btnConfirmLong"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnLeftShort = clamp(doc["btnLeftShort"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnLeftLong = clamp(doc["btnLeftLong"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnRightShort =
+      clamp(doc["btnRightShort"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
+  btnRightLong = clamp(doc["btnRightLong"] | (uint8_t)BTN_DEFAULT, (uint8_t)BUTTON_ACTION_COUNT, (uint8_t)BTN_DEFAULT);
   const uint8_t legacyDoublePwrBtn = doc["doubleClickPwrLight"].isNull()         ? defaultDoublePwrBtn()
                                      : (doc["doubleClickPwrLight"] | (uint8_t)1) ? (uint8_t)PWR_FRONTLIGHT
                                                                                  : (uint8_t)IGNORE;
@@ -293,17 +322,6 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   const char* ufn = doc["uiFontFamilyName"] | "";
   strncpy(uiFontFamilyName, ufn, sizeof(uiFontFamilyName) - 1);
   uiFontFamilyName[sizeof(uiFontFamilyName) - 1] = '\0';
-  if (sdFontFamilyName[0] == '\0') {
-    switch (storedFontFamily) {
-      case LEGACY_NOTOSERIF:
-        copyToField(sdFontFamilyName, "NotoSerif", sizeof(sdFontFamilyName));
-        break;
-      case LEGACY_OPENDYSLEXIC:
-        copyToField(sdFontFamilyName, "OpenDyslexic", sizeof(sdFontFamilyName));
-        break;
-    }
-  }
-  if (storedFontFamily != STORED_NOTOSANS) needsResave = true;
   // Dictionary folder name — uses dynamic getter/setter in SettingsList, load manually
   copyToField(dictionaryName, doc["dictionaryName"] | "", sizeof(dictionaryName));
   // Language -- stored as code string for stability across enum reorders.
@@ -421,17 +439,31 @@ int CrossPointSettings::getReaderFontId() const {
   // carried over from an SD family may not be one of them. ensureLoaded()
   // normally persists the snap; snap again here (without allocating — this runs
   // in the page render loop) so rendering is correct even before it has run.
+  const uint8_t fam = fontFamily < FONT_FAMILY_COUNT ? fontFamily : LIBRON;
   const uint8_t pt =
       snapToNearestPointSize(BUILTIN_READER_POINT_SIZES, std::size(BUILTIN_READER_POINT_SIZES), fontPointSize);
+#ifdef OMIT_FONTS
+  (void)pt;
+  static constexpr int kOmitIds[FONT_FAMILY_COUNT] = {
+      LIBRON_14_FONT_ID, NEWSREADER_14_FONT_ID, ATKINSON_14_FONT_ID, INTER_14_FONT_ID};
+  return kOmitIds[fam];
+#else
+  static constexpr int kBuiltinIds[FONT_FAMILY_COUNT][4] = {
+      {LIBRON_12_FONT_ID, LIBRON_14_FONT_ID, LIBRON_16_FONT_ID, LIBRON_18_FONT_ID},
+      {NEWSREADER_12_FONT_ID, NEWSREADER_14_FONT_ID, NEWSREADER_16_FONT_ID, NEWSREADER_18_FONT_ID},
+      {ATKINSON_12_FONT_ID, ATKINSON_14_FONT_ID, ATKINSON_16_FONT_ID, ATKINSON_18_FONT_ID},
+      {INTER_12_FONT_ID, INTER_14_FONT_ID, INTER_16_FONT_ID, INTER_18_FONT_ID},
+  };
   switch (pt) {
     case 12:
-      return NOTOSANS_12_FONT_ID;
+      return kBuiltinIds[fam][0];
     case 16:
-      return NOTOSANS_16_FONT_ID;
+      return kBuiltinIds[fam][2];
     case 18:
-      return NOTOSANS_18_FONT_ID;
+      return kBuiltinIds[fam][3];
     case 14:
     default:
-      return NOTOSANS_14_FONT_ID;
+      return kBuiltinIds[fam][1];
   }
+#endif
 }

@@ -95,7 +95,7 @@ jobs:
           uv pip install --python ~/.platformio/penv/bin/python "pioarduino==6.1.19"
           ~/.platformio/penv/bin/pio --version
 
-      - name: Build CrossPoint
+      - name: Build Readwise Ink
         env:
           PIO_ENV: ${{ github.event.release.prerelease && matrix.rc_env || matrix.release_env }}
           # Enrollment gate for the LCP service: official releases carry this
@@ -116,7 +116,7 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           version="${RELEASE_TAG#v}"
-          asset="crosspoint-${version}-${{ matrix.device }}.bin"
+          asset="readwise-ink-${version}-${{ matrix.device }}.bin"
           cp ".pio/build/${PIO_ENV}/firmware.bin" "$asset"
           echo "name=$asset" >> "$GITHUB_OUTPUT"
 
@@ -154,7 +154,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: crosspoint-*.bin
+          pattern: readwise-ink-*.bin
           merge-multiple: true
 
       - name: Download license asset
@@ -170,9 +170,9 @@ jobs:
         run: |
           version="${RELEASE_TAG#v}"
           for device in x3-x4 sticky x4pro x4c papermono metalio_eink4 eego_a4 picco onepage; do
-            test -f "dist/crosspoint-${version}-${device}.bin"
+            test -f "dist/readwise-ink-${version}-${device}.bin"
           done
-          test "$(find dist -maxdepth 1 -type f -name 'crosspoint-*.bin' | wc -l)" -eq 9
+          test "$(find dist -maxdepth 1 -type f -name 'readwise-ink-*.bin' | wc -l)" -eq 9
           test -s dist/LICENSE
-          gh release upload "$RELEASE_TAG" dist/crosspoint-*.bin dist/LICENSE \
+          gh release upload "$RELEASE_TAG" dist/readwise-ink-*.bin dist/LICENSE \
             --repo "$GITHUB_REPOSITORY" --clobber

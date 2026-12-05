@@ -423,6 +423,7 @@ sleep_dispatch = main_source.split("  const bool awaitingClickWindow =", 1)[1].s
 dispatch_harness = r"""
 bool slept = false, forwardedRelease = false;
 void enterDeepSleep() { slept = true; }
+bool handleCustomLongPowerAction() { return false; }
 #define LOG_DBG(...) ((void)0)
 void dispatchSleep(MappedInputManager& mappedInputManager, HalGPIO& gpio,
                    bool powerDoubleClickEnabled, unsigned long allowSleepAt,

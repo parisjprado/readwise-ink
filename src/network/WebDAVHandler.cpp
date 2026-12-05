@@ -8,6 +8,7 @@
 
 #include "ClippingStore.h"
 #include "ProtectedPaths.h"
+#include "readwise/ReadwiseSessionQueue.h"
 #include "util/BookCacheUtils.h"
 #include "util/TaskWatchdog.h"
 
@@ -568,6 +569,7 @@ void WebDAVHandler::handleMove(WebServer& s) {
   const bool success = ClippingStore::moveBook(srcPath.c_str(), dstPath.c_str());
 
   if (success) {
+    readwise::renamePendingHighlightBook(srcPath.c_str(), dstPath.c_str());
     if (!dstExists) sleepImageChanged(dstPath.c_str());
     s.send(dstExists ? 204 : 201);
   } else {
@@ -690,7 +692,7 @@ void WebDAVHandler::handleLock(WebServer& s) {
       "<D:locktype><D:write/></D:locktype>\n"
       "<D:lockscope><D:exclusive/></D:lockscope>\n"
       "<D:depth>infinity</D:depth>\n"
-      "<D:owner><D:href>crosspoint</D:href></D:owner>\n"
+      "<D:owner><D:href>readwise-ink</D:href></D:owner>\n"
       "<D:timeout>Second-3600</D:timeout>\n"
       "<D:locktoken><D:href>urn:uuid:dummy-lock-token</D:href></D:locktoken>\n"
       "<D:lockroot><D:href>/</D:href></D:lockroot>\n"

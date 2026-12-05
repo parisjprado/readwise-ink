@@ -54,10 +54,14 @@
 #include "WifiCredentialStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#include "activities/boot_sleep/SleepSyncOverlay.h"
 #include "activities/settings/SdFirmwareUpdateActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 #include "platform/UsbSerialJtagHandoff.h"
+#include "readwise/ReadwiseCredentialStore.h"
+#include "readwise/ReadwiseSessionQueue.h"
+#include "readwise/ReadwiseSyncEngine.h"
 #include "sync/SyncEngine.h"
 #include "util/ButtonNavigator.h"
 #include "util/PluginEvents.h"
@@ -84,44 +88,57 @@ FontCacheManager fontCacheManager(renderer.getFontMap(), renderer.getSdCardFonts
 static unsigned long allowSleepAt = 0;
 
 // Fonts
-EpdFont notosans14RegularFont(&notosans_14_regular);
-EpdFont notosans14BoldFont(&notosans_14_bold);
-EpdFont notosans14ItalicFont(&notosans_14_italic);
-EpdFont notosans14BoldItalicFont(&notosans_14_bolditalic);
-EpdFontFamily notosans14FontFamily(14, &notosans14RegularFont, &notosans14BoldFont, &notosans14ItalicFont,
-                                   &notosans14BoldItalicFont);
-#ifndef OMIT_FONTS
-EpdFont notosans12RegularFont(&notosans_12_regular);
-EpdFont notosans12BoldFont(&notosans_12_bold);
-EpdFont notosans12ItalicFont(&notosans_12_italic);
-EpdFont notosans12BoldItalicFont(&notosans_12_bolditalic);
-EpdFontFamily notosans12FontFamily(12, &notosans12RegularFont, &notosans12BoldFont, &notosans12ItalicFont,
-                                   &notosans12BoldItalicFont);
-EpdFont notosans16RegularFont(&notosans_16_regular);
-EpdFont notosans16BoldFont(&notosans_16_bold);
-EpdFont notosans16ItalicFont(&notosans_16_italic);
-EpdFont notosans16BoldItalicFont(&notosans_16_bolditalic);
-EpdFontFamily notosans16FontFamily(16, &notosans16RegularFont, &notosans16BoldFont, &notosans16ItalicFont,
-                                   &notosans16BoldItalicFont);
-EpdFont notosans18RegularFont(&notosans_18_regular);
-EpdFont notosans18BoldFont(&notosans_18_bold);
-EpdFont notosans18ItalicFont(&notosans_18_italic);
-EpdFont notosans18BoldItalicFont(&notosans_18_bolditalic);
-EpdFontFamily notosans18FontFamily(18, &notosans18RegularFont, &notosans18BoldFont, &notosans18ItalicFont,
-                                   &notosans18BoldItalicFont);
+#define DEFINE_BUILTIN_READER_SIZE(prefix, data_prefix, pt)                                                         \
+  EpdFont prefix##pt##RegularFont(&data_prefix##_##pt##_regular);                                                   \
+  EpdFont prefix##pt##BoldFont(&data_prefix##_##pt##_bold);                                                         \
+  EpdFont prefix##pt##ItalicFont(&data_prefix##_##pt##_italic);                                                     \
+  EpdFont prefix##pt##BoldItalicFont(&data_prefix##_##pt##_bolditalic);                                             \
+  EpdFontFamily prefix##pt##FontFamily(pt, &prefix##pt##RegularFont, &prefix##pt##BoldFont, &prefix##pt##ItalicFont, \
+                                       &prefix##pt##BoldItalicFont)
 
+DEFINE_BUILTIN_READER_SIZE(libron, libron, 14);
+DEFINE_BUILTIN_READER_SIZE(newsreader, newsreader, 14);
+DEFINE_BUILTIN_READER_SIZE(atkinson, atkinson, 14);
+DEFINE_BUILTIN_READER_SIZE(inter, inter, 14);
+
+#ifndef OMIT_FONTS
+DEFINE_BUILTIN_READER_SIZE(libron, libron, 12);
+DEFINE_BUILTIN_READER_SIZE(libron, libron, 16);
+DEFINE_BUILTIN_READER_SIZE(libron, libron, 18);
+
+DEFINE_BUILTIN_READER_SIZE(newsreader, newsreader, 12);
+DEFINE_BUILTIN_READER_SIZE(newsreader, newsreader, 16);
+DEFINE_BUILTIN_READER_SIZE(newsreader, newsreader, 18);
+
+DEFINE_BUILTIN_READER_SIZE(atkinson, atkinson, 12);
+DEFINE_BUILTIN_READER_SIZE(atkinson, atkinson, 16);
+DEFINE_BUILTIN_READER_SIZE(atkinson, atkinson, 18);
+
+DEFINE_BUILTIN_READER_SIZE(inter, inter, 12);
+DEFINE_BUILTIN_READER_SIZE(inter, inter, 16);
+DEFINE_BUILTIN_READER_SIZE(inter, inter, 18);
 #endif  // OMIT_FONTS
 
-EpdFont smallFont(&ubuntu_8_regular);
-EpdFontFamily smallFontFamily(8, &smallFont);
+#undef DEFINE_BUILTIN_READER_SIZE
 
-EpdFont ui10RegularFont(&ubuntu_10_regular);
-EpdFont ui10BoldFont(&ubuntu_10_bold);
-EpdFontFamily ui10FontFamily(10, &ui10RegularFont, &ui10BoldFont);
+#define DEFINE_BUILTIN_UI_FAMILY(prefix, data_prefix)                        \
+  EpdFont prefix##SmallFont(&data_prefix##_8_regular);                       \
+  EpdFontFamily prefix##SmallFontFamily(8, &prefix##SmallFont);              \
+  EpdFont prefix##Ui10RegularFont(&data_prefix##_10_regular);                \
+  EpdFont prefix##Ui10BoldFont(&data_prefix##_10_bold);                      \
+  EpdFontFamily prefix##Ui10FontFamily(10, &prefix##Ui10RegularFont, &prefix##Ui10BoldFont); \
+  EpdFont prefix##Ui12RegularFont(&data_prefix##_12_regular);                \
+  EpdFont prefix##Ui12BoldFont(&data_prefix##_12_bold);                      \
+  EpdFontFamily prefix##Ui12FontFamily(12, &prefix##Ui12RegularFont, &prefix##Ui12BoldFont)
 
-EpdFont ui12RegularFont(&ubuntu_12_regular);
-EpdFont ui12BoldFont(&ubuntu_12_bold);
-EpdFontFamily ui12FontFamily(12, &ui12RegularFont, &ui12BoldFont);
+DEFINE_BUILTIN_UI_FAMILY(libronUi, libron_ui);
+#ifndef OMIT_FONTS
+DEFINE_BUILTIN_UI_FAMILY(newsreaderUi, newsreader_ui);
+DEFINE_BUILTIN_UI_FAMILY(atkinsonUi, atkinson_ui);
+DEFINE_BUILTIN_UI_FAMILY(interUi, inter_ui);
+#endif  // OMIT_FONTS
+
+#undef DEFINE_BUILTIN_UI_FAMILY
 
 // Definitions for SilentRestart.h. RTC_NOINIT survives ESP.restart() but not power loss.
 RTC_NOINIT_ATTR uint32_t silentRebootMagic;
@@ -232,6 +249,37 @@ void toggleFrontlight() {
   SETTINGS.frontlightOn = lightOn ? 1 : 0;
   SETTINGS.saveToFile();
   LOG_INF("LIGHT", "Frontlight toggled %s", lightOn ? "on" : "off");
+}
+
+static bool pendingDeepSleepRequest = false;
+
+void requestDeepSleep() { pendingDeepSleepRequest = true; }
+
+static bool handleCustomLongPowerAction() {
+  switch (SETTINGS.longPwrBtn) {
+    case CrossPointSettings::BTN_DISABLED:
+      mappedInputManager.consumePowerGesture();
+      return true;
+    case CrossPointSettings::BTN_FORCE_REFRESH:
+      mappedInputManager.consumePowerGesture();
+      if (!activityManager.handleForcedRefresh()) {
+        RenderLock lock;
+        renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+      }
+      return true;
+    case CrossPointSettings::BTN_TOGGLE_FRONTLIGHT:
+      mappedInputManager.consumePowerGesture();
+      toggleFrontlight();
+      return true;
+    case CrossPointSettings::BTN_TOGGLE_NIGHT_MODE:
+      mappedInputManager.consumePowerGesture();
+      SETTINGS.screenInverted = SETTINGS.screenInverted ? 0 : 1;
+      SETTINGS.saveToFile();
+      activityManager.requestUpdate();
+      return true;
+    default:
+      return false;
+  }
 }
 
 // Applies the slide switch's position to the bound function at boot, on each
@@ -401,10 +449,27 @@ static std::vector<WifiCredential> pickSleepNetworks() {
   return picked;
 }
 
+static bool tryJoinSleepWifiNetwork(const WifiCredential& network, const uint32_t timeoutMs,
+                                    const bool needDisconnect) {
+  LOG_INF("SLP", "Joining %s", network.ssid.c_str());
+  if (needDisconnect) {
+    WiFi.disconnect(true, true);
+    delay(50);
+  }
+  WiFi.begin(network.ssid.c_str(), network.password.c_str());
+  const unsigned long joinDeadline = millis() + timeoutMs;
+  while (WiFi.status() != WL_CONNECTED && millis() < joinDeadline) {
+    delay(50);
+  }
+  if (WiFi.status() == WL_CONNECTED) return true;
+  LOG_INF("SLP", "Join of %s timed out (status %d)", network.ssid.c_str(), static_cast<int>(WiFi.status()));
+  return false;
+}
+
 // Joins a saved network for work done on the way into sleep.
-// Bounded by a 10-second deadline per network, two networks at most, and
-// skipped below 20% battery; every reason
-// for not connecting is logged, because sleep itself never reports a failure.
+// Fast-paths the last connected network (or sole saved network) directly without
+// burning 2-4 seconds on a full-channel scan, and falls back to pickSleepNetworks()
+// only if needed. Skipped below 20% battery.
 static bool joinWifiForSleep(const bool showPopup) {
   if (WiFi.status() == WL_CONNECTED) return true;
   // Plugin delivery and book sync both call this; a failed join is not repeated in the same sleep.
@@ -420,34 +485,58 @@ static bool joinWifiForSleep(const bool showPopup) {
   }
   // Sleep can be the first WiFi use since boot or deep-sleep wake.
   WIFI_STORE.loadFromFile();
-  if (showPopup) GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
-  WiFi.mode(WIFI_STA);
-  const std::vector<WifiCredential> networks = pickSleepNetworks();
-  if (networks.empty()) {
-    LOG_INF("SLP", "Sleep WiFi join skipped: no saved network in range");
+  const size_t credCount = WIFI_STORE.getCredentialCount();
+  if (credCount == 0) {
+    LOG_INF("SLP", "Sleep WiFi join skipped: no saved network");
     return false;
   }
-  // A network can be in range and still refuse the join (changed password, weak
-  // signal), so a second saved network gets one attempt.
-  // Same preparation as the WiFi screen's connect: no SDK-stored network, a
-  // clean station state after the scan, and the strongest access point of a
-  // network that has several.
+  if (showPopup) GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+
+  bool needDisconnect = (WiFi.getMode() != WIFI_MODE_NULL);
+  WiFi.mode(WIFI_STA);
   WiFi.persistent(false);
-  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setScanMethod(WIFI_FAST_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-  for (const WifiCredential& network : networks) {
-    LOG_INF("SLP", "Joining %s", network.ssid.c_str());
-    WiFi.disconnect(true, true);
-    delay(100);
-    WiFi.begin(network.ssid.c_str(), network.password.c_str());
-    const unsigned long joinDeadline = millis() + 10000;
-    while (WiFi.status() != WL_CONNECTED && millis() < joinDeadline) {
-      delay(100);
+
+  const std::string lastSsid = WIFI_STORE.getLastConnectedSsid();
+  if (credCount == 1) {
+    if (auto only = WIFI_STORE.getCredentialAt(0)) {
+      tryJoinSleepWifiNetwork(*only, 8000, needDisconnect);
     }
-    if (WiFi.status() == WL_CONNECTED) break;
-    LOG_INF("SLP", "Join of %s timed out (status %d)", network.ssid.c_str(), static_cast<int>(WiFi.status()));
+  } else {
+    if (!lastSsid.empty()) {
+      if (auto lastCred = WIFI_STORE.findCredential(lastSsid)) {
+        tryJoinSleepWifiNetwork(*lastCred, 5000, needDisconnect);
+        needDisconnect = true;
+      }
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+      if (needDisconnect) {
+        WiFi.disconnect(false);
+        delay(50);
+        needDisconnect = false;
+      }
+      WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+      const std::vector<WifiCredential> networks = pickSleepNetworks();
+      if (networks.empty()) {
+        LOG_INF("SLP", "Sleep WiFi join skipped: no saved network in range");
+        return false;
+      }
+      for (const WifiCredential& network : networks) {
+        if (networks.size() > 1 && !lastSsid.empty() && network.ssid == lastSsid) {
+          continue;  // Already tried lastSsid directly above; try the alternative network first.
+        }
+        if (tryJoinSleepWifiNetwork(network, 8000, needDisconnect)) break;
+        needDisconnect = true;
+      }
+    }
   }
+
   if (WiFi.status() != WL_CONNECTED) return false;
+  const std::string connectedSsid = WiFi.SSID().c_str();
+  if (!connectedSsid.empty() && connectedSsid != lastSsid) {
+    WIFI_STORE.setLastConnectedSsid(connectedSsid);
+  }
   // Modem sleep can stall requests for seconds; the radio is torn down right after this work.
   WiFi.setSleep(false);
   trustedtime::startSync();  // snap the clock floor while the network is up
@@ -507,33 +596,149 @@ static void deliverSleepPluginEvents(const bool allowNetwork) {
   if (joinWifiForSleep(true)) pluginevents::drain(&renderer, 4, SLEEP_DRAIN_LIMITS);
 }
 
-// Sync On Sleep: syncs the book the reader was showing. Runs after the sleep
-// screen is up, so the reader's memory is free and nothing is drawn afterwards.
-static void syncBookOnSleep(const bool allowNetwork) {
-  if (!syncEngine::sleepSyncPending()) return;
+static bool canAttemptReadwiseSleepSync(const bool allowNetwork) {
+  if (!readwise::hasPendingSleepWork()) return false;
   if (!allowNetwork) {
-    LOG_INF("SLP", "Sync on sleep skipped: network not allowed");
-    return;
+    LOG_INF("SLP", "Readwise sync on sleep skipped: network not allowed");
+    readwise::clearSleepBook();
+    return false;
   }
 #if FREEINK_DEVICE_PICCO
-  // The USB charge strip redraws from the framebuffer, which the sync borrows.
+  // The USB charge strip redraws from the framebuffer, which sleep sync borrows.
   if (gpio.isUsbConnected()) {
-    LOG_INF("SLP", "Sync on sleep skipped on USB power");
-    return;
+    LOG_INF("SLP", "Readwise sync on sleep skipped on USB power");
+    readwise::clearSleepBook();
+    return false;
   }
 #endif
-  if (!joinWifiForSleep(false)) return;
-  {
-    RenderLock lock;
-    GfxRenderer::FrameBufferLoan loan(renderer);
-    if (!syncEngine::prepareSleepSync()) return;
-  }
-  // Other boards run the network without the render lock, as the manual sync does.
-#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+  return true;
+}
+
+static bool replaySleepSyncOverlay(const SleepSyncCapture& capture, const char* statusText) {
   RenderLock lock;
-  GfxRenderer::FrameBufferLoan loan(renderer);
+  const auto prevOrientation = renderer.getOrientation();
+  renderer.setOrientation(capture.orientation);
+
+  const auto restoreOrientation = [&](const bool ok) {
+    renderer.setOrientation(prevOrientation);
+    return ok;
+  };
+
+  if (capture.isAbsoluteGray) {
+    if (!capture.hasPlane(0) || !capture.hasPlane(1)) return restoreOrientation(false);
+    renderer.setRenderMode(GfxRenderer::BW);
+    if (!capture.loadPlane(0, renderer) || !renderer.displayGrayscaleBase(capture.grayMode)) {
+      return restoreOrientation(false);
+    }
+    renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
+    if (statusText) drawTopCenterSleepStatusPill(renderer, statusText);
+    renderer.copyGrayscaleLsbBuffers();
+
+    if (!capture.loadPlane(1, renderer)) {
+      renderer.setRenderMode(GfxRenderer::BW);
+      return restoreOrientation(false);
+    }
+    renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
+    if (statusText) drawTopCenterSleepStatusPill(renderer, statusText);
+    renderer.copyGrayscaleMsbBuffers();
+
+    renderer.displayGrayBuffer();
+    renderer.setRenderMode(GfxRenderer::BW);
+    return restoreOrientation(true);
+  }
+
+  renderer.setRenderMode(GfxRenderer::BW);
+  if (!capture.loadPlane(0, renderer)) return restoreOrientation(false);
+
+  if (statusText) {
+    drawTopCenterSleepStatusPill(renderer, statusText);
+    if (capture.isQuickResume && capture.useFastQuickResume) {
+      renderer.displayGrayscaleBase(HalDisplay::FAST_REFRESH);
+    } else {
+      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+    }
+    return restoreOrientation(true);
+  }
+
+  // Final clean restore (no pill): non-absolute overlay grayscale falls back to full sleep render.
+  if (capture.isOverlayGray) return restoreOrientation(false);
+
+  if (capture.isQuickResume) {
+    if (capture.useFastQuickResume) {
+      renderer.displayGrayscaleBase(HalDisplay::FAST_REFRESH);
+    } else {
+      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+    }
+  } else {
+    renderer.displayBuffer(kSleepCleanRefresh);
+  }
+  return restoreOrientation(true);
+}
+
+// Sync On Sleep: uploads reading progress, duration, words, and highlights while
+// keeping the user's full-res lockscreen visible the entire time with a subtle
+// top-center status pill ("Syncing..." -> "Synced" / "Sync Failed"), then restores
+// the untouched lockscreen planes cleanly before deep sleep.
+static bool syncBookOnSleep(const bool fromTimeout, SleepSyncCapture& syncCapture, const bool isQuickResumeSleep) {
+  const uint32_t loansBefore = renderer.frameBufferLoanCount();
+  if (isQuickResumeSleep && !syncCapture.captured) {
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+    LOG_INF("SLP", "Quick Resume capture unavailable; skipping sleep sync to preserve frame");
+    readwise::clearSleepBook();
+    syncCapture.cleanup();
+    return true;
 #endif
-  syncEngine::syncOnSleep();
+  }
+
+  readwise::SyncStatus status = readwise::SyncStatus::Failed;
+  if (joinWifiForSleep(false)) {
+    bool prepared = false;
+    {
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+      RenderLock lock;
+      GfxRenderer::FrameBufferLoan loan(renderer);
+#endif
+      prepared = readwise::prepareSleepSync();
+    }
+    if (prepared) {
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+      RenderLock lock;
+      GfxRenderer::FrameBufferLoan loan(renderer);
+#endif
+      status = readwise::syncOnSleep();
+    } else {
+      status = readwise::SyncStatus::Skipped;
+    }
+  } else {
+    readwise::clearSleepBook();
+    status = readwise::SyncStatus::Failed;
+  }
+
+  // Tear down Wi-Fi immediately so radio power stops and C3 DRAM is free before final refreshes.
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+
+  const bool canReplay = syncCapture.captured;
+  const bool hadPillOnScreen = syncCapture.initialPillDrawn || canReplay;
+  if (status != readwise::SyncStatus::Skipped && canReplay) {
+    const char* resultText =
+        (status == readwise::SyncStatus::Success) ? tr(STR_READWISE_SYNCED) : tr(STR_READWISE_SYNC_FAILED);
+    replaySleepSyncOverlay(syncCapture, resultText);
+    delay(650);
+  }
+
+  const bool restored = canReplay && replaySleepSyncOverlay(syncCapture, nullptr);
+  syncCapture.cleanup();
+  if (isQuickResumeSleep) {
+    return (renderer.frameBufferLoanCount() == loansBefore) || restored;
+  }
+  if (hadPillOnScreen && !restored &&
+      SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM) {
+    activityManager.goToSleep(fromTimeout, nullptr);
+  }
+  return true;
 }
 
 #if FREEINK_DEVICE_PICCO
@@ -606,16 +811,25 @@ void enterDeepSleep(bool fromTimeout = false) {
 
   APP_STATE.saveToFile();
 
-  activityManager.goToSleep(fromTimeout);
-
-  if (isQuickResumeSleep) {
-    saveSleepFrameBuffer();
-  } else if (Storage.exists(SLEEP_FRAME_FILE)) {
-    // A stale Quick Resume frame must not replace the selected sleep screen during wake.
-    Storage.remove(SLEEP_FRAME_FILE);
+  const bool doReadwiseSync = canAttemptReadwiseSleepSync(bluetoothStopped);
+  SleepSyncCapture syncCapture;
+  if (doReadwiseSync) {
+    syncCapture.initialStatus = tr(STR_READWISE_SYNCING);
   }
 
-  syncBookOnSleep(bluetoothStopped);
+  activityManager.goToSleep(fromTimeout, doReadwiseSync ? &syncCapture : nullptr);
+
+  bool quickResumeFrameReady = true;
+  if (doReadwiseSync) {
+    quickResumeFrameReady = syncBookOnSleep(fromTimeout, syncCapture, isQuickResumeSleep);
+  }
+
+  if (isQuickResumeSleep && quickResumeFrameReady) {
+    saveSleepFrameBuffer();
+  } else if (Storage.exists(SLEEP_FRAME_FILE)) {
+    // A stale or wiped Quick Resume frame must not replace the selected sleep screen during wake.
+    Storage.remove(SLEEP_FRAME_FILE);
+  }
 
   // Tear down WiFi so the modem power domain isn't held alive across deep sleep.
   // Wake from deep sleep is effectively a chip reset, so no state needs to survive.
@@ -663,17 +877,40 @@ void setupDisplayAndFonts(bool seamless = false) {
   }
   fontCacheManager.setFontDecompressor(&fontDecompressor);
   renderer.setFontCacheManager(&fontCacheManager);
-  renderer.insertFont(NOTOSANS_14_FONT_ID, notosans14FontFamily);
+  renderer.insertFont(LIBRON_14_FONT_ID, libron14FontFamily);
+  renderer.insertFont(NEWSREADER_14_FONT_ID, newsreader14FontFamily);
+  renderer.insertFont(ATKINSON_14_FONT_ID, atkinson14FontFamily);
+  renderer.insertFont(INTER_14_FONT_ID, inter14FontFamily);
 #ifndef OMIT_FONTS
-  renderer.insertFont(NOTOSANS_12_FONT_ID, notosans12FontFamily);
-  renderer.insertFont(NOTOSANS_16_FONT_ID, notosans16FontFamily);
-  renderer.insertFont(NOTOSANS_18_FONT_ID, notosans18FontFamily);
-#endif  // OMIT_FONTS
-  renderer.insertFont(UI_10_FONT_ID, ui10FontFamily);
-  renderer.insertFont(UI_12_FONT_ID, ui12FontFamily);
-  renderer.insertFont(SMALL_FONT_ID, smallFontFamily);
+  renderer.insertFont(LIBRON_12_FONT_ID, libron12FontFamily);
+  renderer.insertFont(LIBRON_16_FONT_ID, libron16FontFamily);
+  renderer.insertFont(LIBRON_18_FONT_ID, libron18FontFamily);
 
-  sdFontSystem.begin(renderer, smallFontFamily, ui10FontFamily, ui12FontFamily);
+  renderer.insertFont(NEWSREADER_12_FONT_ID, newsreader12FontFamily);
+  renderer.insertFont(NEWSREADER_16_FONT_ID, newsreader16FontFamily);
+  renderer.insertFont(NEWSREADER_18_FONT_ID, newsreader18FontFamily);
+
+  renderer.insertFont(ATKINSON_12_FONT_ID, atkinson12FontFamily);
+  renderer.insertFont(ATKINSON_16_FONT_ID, atkinson16FontFamily);
+  renderer.insertFont(ATKINSON_18_FONT_ID, atkinson18FontFamily);
+
+  renderer.insertFont(INTER_12_FONT_ID, inter12FontFamily);
+  renderer.insertFont(INTER_16_FONT_ID, inter16FontFamily);
+  renderer.insertFont(INTER_18_FONT_ID, inter18FontFamily);
+#endif  // OMIT_FONTS
+  renderer.insertFont(UI_10_FONT_ID, libronUiUi10FontFamily);
+  renderer.insertFont(UI_12_FONT_ID, libronUiUi12FontFamily);
+  renderer.insertFont(SMALL_FONT_ID, libronUiSmallFontFamily);
+
+  static const SdCardFontSystem::BuiltinUiFontFamily kBuiltinUiFonts[] = {
+      {"Libron", &libronUiSmallFontFamily, &libronUiUi10FontFamily, &libronUiUi12FontFamily},
+#ifndef OMIT_FONTS
+      {"Newsreader", &newsreaderUiSmallFontFamily, &newsreaderUiUi10FontFamily, &newsreaderUiUi12FontFamily},
+      {"Atkinson Hyperlegible Next", &atkinsonUiSmallFontFamily, &atkinsonUiUi10FontFamily, &atkinsonUiUi12FontFamily},
+      {"Inter", &interUiSmallFontFamily, &interUiUi10FontFamily, &interUiUi12FontFamily},
+#endif  // OMIT_FONTS
+  };
+  sdFontSystem.begin(renderer, kBuiltinUiFonts, std::size(kBuiltinUiFonts));
 
   LOG_DBG("MAIN", "Fonts setup");
 }
@@ -792,6 +1029,7 @@ void setup() {
   RECENT_BOOKS.loadFromFile();
   I18N.setLanguage(static_cast<Language>(SETTINGS.language));
   KOREADER_STORE.loadFromFile();
+  READWISE_STORE.loadFromFile();
   OPDS_STORE.loadFromFile();
   OPDS_TOKENS.loadFromFile();
   LCP_PASSPHRASES.loadFromFile();
@@ -813,6 +1051,7 @@ void setup() {
   // Restore the monotonic clock floor before anything reads time() (event
   // timestamps, loan-expiry checks).
   trustedtime::init();
+  readwise::recoverActiveSessionCheckpoint();
   bleturner::begin(pageturner::host, SETTINGS.ble);
 
   switch (wakeupReason) {
@@ -873,7 +1112,7 @@ void setup() {
     SETTINGS.doublePwrBtn = CrossPointSettings::IGNORE;
   }
 
-  LOG_DBG("MAIN", "Starting CrossPoint version " CROSSPOINT_VERSION);
+  LOG_DBG("MAIN", "Starting Readwise Ink version " CROSSPOINT_VERSION);
 
   // Apply a switch moved during sleep before the first paint, so the wake
   // screen does not draw in the old night mode and then repaint.
@@ -1215,6 +1454,9 @@ void loop() {
     if (gpio.isPressed(HalGPIO::BTN_DOWN)) {
       return;
     }
+    if (handleCustomLongPowerAction()) {
+      return;
+    }
     LOG_DBG("MAIN", "Power button held %lums, sleeping", gpio.getPowerButtonHeldTime());
     enterDeepSleep();
     // This should never be hit as `enterDeepSleep` calls esp_deep_sleep_start
@@ -1235,6 +1477,17 @@ void loop() {
     return;
   }
 #endif
+
+  // When Short Press = Sleep and Long Press is customized to a non-sleep action,
+  // getPowerButtonDuration() uses the normal hold threshold so long hold runs
+  // the custom action and a short release enters sleep here (when double-click
+  // is enabled, powerSleepClick() already dispatches single-click sleep).
+  if (!powerDoubleClickEnabled && SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP &&
+      SETTINGS.longPwrBtn != CrossPointSettings::BTN_SLEEP && SETTINGS.longPwrBtn != CrossPointSettings::BTN_DEFAULT &&
+      loopStartTime >= allowSleepAt && mappedInputManager.wasShortPowerReleased()) {
+    enterDeepSleep();
+    return;
+  }
 
   // Refresh screen when power button is short-pressed with FORCE_REFRESH setting.
   if (mappedInputManager.homeButtonAction() == HomeButtonAction::ToggleFrontlight) {
@@ -1262,6 +1515,11 @@ void loop() {
 
   const unsigned long activityStartTime = millis();
   activityManager.loop();
+  if (pendingDeepSleepRequest) {
+    pendingDeepSleepRequest = false;
+    enterDeepSleep();
+    return;
+  }
   const unsigned long activityDuration = millis() - activityStartTime;
   // Time blocked in the activity (e.g. a synchronous download) is not idle
   // time, so it is not counted toward auto-sleep.

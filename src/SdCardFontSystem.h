@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 class GfxRenderer;
@@ -31,8 +32,22 @@ class SdCardFontSystem {
   ~SdCardFontSystem();
   SdCardFontSystem(const SdCardFontSystem&) = delete;
   SdCardFontSystem& operator=(const SdCardFontSystem&) = delete;
+  struct BuiltinUiFontFamily {
+    const char* name = nullptr;
+    const EpdFontFamily* small = nullptr;
+    const EpdFontFamily* ui10 = nullptr;
+    const EpdFontFamily* ui12 = nullptr;
+  };
+  static constexpr size_t MAX_BUILTIN_UI_FAMILIES = 4;
+
   /// Discover SD card fonts and load user's saved selection. Call once during setup.
-  void begin(GfxRenderer& renderer, const EpdFontFamily& small, const EpdFontFamily& ui10, const EpdFontFamily& ui12);
+  /// Built-in UI font 0 is the default (Libron).
+  void begin(GfxRenderer& renderer, const BuiltinUiFontFamily* builtinUiFamilies, size_t builtinUiCount);
+
+  size_t builtinUiFontCount() const { return builtinUiCount_; }
+  const char* builtinUiFontName(size_t index) const;
+  bool isBuiltinUiFontName(std::string_view name) const;
+  bool isActiveUiFontBuiltin() const { return activeUiIsBuiltin_; }
 
   /// Ensure the correct SD font family is loaded for the current settings.
   /// Call before entering the reader or after settings change.
@@ -43,8 +58,8 @@ class SdCardFontSystem {
 
   static bool supportsUiFont(const SdCardFontFamilyInfo& family);
 
-  /// Bind the UI font to an installed family or the built-ins (empty name).
-  /// Returns false on failure, with the built-ins restored. The caller holds
+  /// Bind the UI font to an installed family or built-in family (empty name = default Libron).
+  /// Returns false on failure, with the default built-in restored. The caller holds
   /// RenderLock after startup.
   bool applyUiFont(GfxRenderer& renderer, const char* name);
   const char* activeUiFontName() const;
@@ -77,6 +92,7 @@ class SdCardFontSystem {
 
  private:
   bool loadUiCpfonts(const SdCardFontFamilyInfo& family, GfxRenderer& renderer);
+  void bindBuiltinUiFamily(GfxRenderer& renderer, size_t index);
   void restoreBuiltinUiFonts(GfxRenderer& renderer);
   void clearCpfontUiFallbacks(GfxRenderer& renderer);
   void handleMissingFamily() const;
@@ -149,6 +165,9 @@ class SdCardFontSystem {
   SdCardFontManager manager_;
   SdCardFontManager uiCpfonts_;
   int cpfontUiIds_[3] = {};
+  BuiltinUiFontFamily builtinUiFamilies_[MAX_BUILTIN_UI_FAMILIES] = {};
+  size_t builtinUiCount_ = 0;
+  bool activeUiIsBuiltin_ = true;
   const EpdFontFamily* builtinUiFonts_[3] = {};
   char activeUiFontName_[SdCardFontRegistry::FAMILY_NAME_CAPACITY] = "";
   std::atomic<bool> registryDirty_{false};

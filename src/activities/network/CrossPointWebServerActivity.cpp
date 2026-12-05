@@ -23,9 +23,9 @@
 
 namespace {
 // AP Mode configuration
-constexpr const char* AP_SSID = "CrossPoint-Reader";
+constexpr const char* AP_SSID = "Readwise-Ink";
 constexpr const char* AP_PASSWORD = nullptr;  // Open network for ease of use
-constexpr const char* AP_HOSTNAME = "crosspoint";
+constexpr const char* AP_HOSTNAME = "readwise-ink";
 constexpr uint8_t AP_CHANNEL = 1;
 constexpr uint8_t AP_MAX_CONNECTIONS = 4;
 constexpr int QR_CODE_WIDTH = 198;
@@ -152,25 +152,12 @@ void CrossPointWebServerActivity::onNetworkModeSelected(const NetworkMode mode) 
     modeName = "Connect to Calibre";
   } else if (mode == NetworkMode::CREATE_HOTSPOT) {
     modeName = "Create Hotspot";
-  } else if (mode == NetworkMode::OPDS_BROWSER) {
-    modeName = "OPDS Browser";
 #if FREEINK_CAP_USB_MSC
   } else if (mode == NetworkMode::USB_DRIVE) {
     modeName = "USB Drive";
 #endif
   }
   LOG_DBG("WEBACT", "Network mode selected: %s", modeName);
-
-  // The OPDS browser joins Wi-Fi itself. Wi-Fi is still on if the user backed
-  // out of Join Network; turn it off so onExit does not restart to Home.
-  if (mode == NetworkMode::OPDS_BROWSER) {
-    if (WiFi.getMode() != WIFI_MODE_NULL) {
-      WiFi.disconnect(false);
-      WiFi.mode(WIFI_OFF);
-    }
-    activityManager.goToBrowser();
-    return;
-  }
 
 #if FREEINK_CAP_USB_MSC
   if (mode == NetworkMode::USB_DRIVE) {

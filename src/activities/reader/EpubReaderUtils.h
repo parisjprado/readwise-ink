@@ -4,6 +4,9 @@
 #include <Epub/PageLink.h>
 #include <Logging.h>
 
+#include <algorithm>
+#include <cmath>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -39,6 +42,26 @@ inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int p
   }
   LOG_DBG("ERS", "Progress saved: spine=%d offset=%u page=%d", spineIndex, visibleTextOffset.value_or(0), pageNumber);
   return true;
+}
+
+inline bool applyRemoteProgressRatio(const std::string& epubPath, const float progress, const bool buildIfMissing) {
+  const float clamped = std::clamp(progress, 0.0f, 0.999f);
+  // Heap-allocate Epub so buildIfMissing metadata parsing does not overflow the 8 KB C3 loopTask stack.
+  auto epub = std::make_shared<Epub>(epubPath, "/.crosspoint");
+  epub->setupCacheDir();
+  if (!epub->load(buildIfMissing, /*skipLoadingCss=*/true)) {
+    return false;
+  }
+  const size_t bookSize = epub->getBookSize();
+  const int spineCount = epub->getSpineItemsCount();
+  if (bookSize == 0 || spineCount <= 0) {
+    return false;
+  }
+  const size_t targetSize =
+      std::min<size_t>(bookSize - 1, static_cast<size_t>(std::round(static_cast<double>(bookSize) * clamped)));
+  int targetSpine = epub->getSpineIndexForSize(targetSize);
+  if (targetSpine < 0) targetSpine = spineCount - 1;
+  return saveProgress(*epub, targetSpine, 0, 0);
 }
 
 inline const PageLink* linkAtPoint(const std::vector<PageLink>& links, const int x, const int y, const int marginLeft,

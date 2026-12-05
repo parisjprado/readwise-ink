@@ -15,8 +15,9 @@
 #include "settings/SettingsSection.h"
 #include "util/ScreenshotInfo.h"
 
-class Activity;    // forward declaration
-class RenderLock;  // forward declaration
+class Activity;          // forward declaration
+class RenderLock;        // forward declaration
+struct SleepSyncCapture;  // forward declaration
 
 enum class HomeMenuItem { NONE, FILE_BROWSER, LIBRARY, PLUGINS, OPDS_BROWSER, FILE_TRANSFER, SETTINGS_MENU };
 
@@ -94,7 +95,7 @@ class ActivityManager {
   void goToBrowser();
   void goToPlugins();
   void goToReader(std::string path, bool allowFastInitialRefresh = false);
-  void goToSleep(bool fromTimeout = false);
+  void goToSleep(bool fromTimeout = false, SleepSyncCapture* syncCapture = nullptr);
   void goToBoot();
   void goToFullScreenMessage(std::string message, EpdFontFamily::Style style = EpdFontFamily::REGULAR);
   void goToCrashReport();

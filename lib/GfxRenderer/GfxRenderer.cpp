@@ -321,7 +321,12 @@ int GfxRenderer::resolveTextFontId(const int fontId, const char* text, const Epd
     return fontId;  // unknown primary or fallback not loaded — let the caller handle it
   }
   const EpdFontFamily& primary = fontIt->second;
-  if (primary.hasGlyphFallback()) return fontId;
+  const bool isSdBackedPrimary = sdCardFonts_.find(fontId) != sdCardFonts_.end()
+#if CROSSPOINT_VECTOR_FONTS
+                                 || ttfFonts_.find(fontId) != ttfFonts_.end()
+#endif
+      ;
+  if (primary.hasGlyphFallback() && isSdBackedPrimary) return fontId;
   const EpdFontFamily& fallback = fallbackIt->second;
   const char* cursor = text;
   uint32_t cp;
@@ -347,8 +352,14 @@ void GfxRenderer::prewarmFallbackText(const int fontId, const TextGetter getter,
   int fallbackFontId = fontId;
   const auto primary = fontMap.find(fontId);
   if (primary == fontMap.end()) return;
-  if (!primary->second.hasGlyphFallback()) {
-    // Default can redirect a whole string to the reader's SD font.
+  const bool isSdBackedPrimary = sdCardFonts_.find(fontId) != sdCardFonts_.end()
+#if CROSSPOINT_VECTOR_FONTS
+                                 || ttfFonts_.find(fontId) != ttfFonts_.end()
+#endif
+      ;
+  if (!(primary->second.hasGlyphFallback() && isSdBackedPrimary)) {
+    // Built-in UI fonts (including secondary families with Libron fallback)
+    // can redirect a whole string to the reader's SD font for missing scripts.
     for (uint32_t i = 0; i < textCount && fallbackFontId == fontId; i++) {
       const char* text = getter(ctx, i);
       if (!text || !*text) continue;

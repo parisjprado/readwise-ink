@@ -112,11 +112,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   };
 
   // Font family options (built-in fonts only; SD card fonts use sdFontFamilyName)
-  enum FONT_FAMILY { NOTOSANS = 0, FONT_FAMILY_COUNT };
-  static constexpr uint8_t LEGACY_NOTOSERIF = 0;
-  // Persisted IDs stay stable even though the built-in menu now starts at zero.
-  static constexpr uint8_t STORED_NOTOSANS = 1;
-  static constexpr uint8_t LEGACY_OPENDYSLEXIC = 2;
+  enum FONT_FAMILY { LIBRON = 0, NEWSREADER = 1, ATKINSON = 2, INTER = 3, FONT_FAMILY_COUNT };
   static constexpr uint8_t BUILTIN_FONT_COUNT = FONT_FAMILY_COUNT;
   // Reader font size is a point size, not an enum slot — see fontPointSize.
   // Legacy 1.4-and-earlier files stored a 0..3 SMALL/MEDIUM/LARGE/EXTRA_LARGE
@@ -180,6 +176,29 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     PWR_READER_MENU = 9,
     PWR_FRONTLIGHT = 10,
     SHORT_PWRBTN_COUNT
+  };
+
+  // Customizable short/long press actions for all physical buttons.
+  enum BUTTON_ACTION : uint8_t {
+    BTN_DEFAULT = 0,
+    BTN_SLEEP = 1,
+    BTN_NEXT_PAGE = 2,
+    BTN_PREV_PAGE = 3,
+    BTN_NEXT_CHAPTER = 4,
+    BTN_PREV_CHAPTER = 5,
+    BTN_READER_MENU = 6,
+    BTN_SYNC_READWISE = 7,
+    BTN_HIGHLIGHT = 8,
+    BTN_BOOKMARK = 9,
+    BTN_DICTIONARY = 10,
+    BTN_FOOTNOTES = 11,
+    BTN_FORCE_REFRESH = 12,
+    BTN_ROTATE_SCREEN = 13,
+    BTN_TOGGLE_FRONTLIGHT = 14,
+    BTN_TOGGLE_NIGHT_MODE = 15,
+    BTN_GO_HOME = 16,
+    BTN_DISABLED = 17,
+    BUTTON_ACTION_COUNT
   };
 
   // Long-press Confirm action while reading an EPUB. Persisted values are stable;
@@ -301,8 +320,23 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t characterSpacing = CHARACTER_SPACING_OFFSET;
   int8_t getCharacterSpacing() const { return static_cast<int8_t>(characterSpacing - CHARACTER_SPACING_OFFSET); }
   uint8_t textAntiAliasing = 1;
-  // Short power button click behaviour
-  uint8_t shortPwrBtn = IGNORE;
+  // Short power button click behaviour (default: Sleep/Lock for easy one-click lock & unlock)
+  uint8_t shortPwrBtn = SLEEP;
+  // Long power button press behaviour (default: Sleep/Lock)
+  uint8_t longPwrBtn = BTN_SLEEP;
+  // Per-button short & long press customization in the reader (BTN_DEFAULT = standard behavior)
+  uint8_t btnUpShort = BTN_DEFAULT;
+  uint8_t btnUpLong = BTN_DEFAULT;
+  uint8_t btnDownShort = BTN_DEFAULT;
+  uint8_t btnDownLong = BTN_DEFAULT;
+  uint8_t btnBackShort = BTN_DEFAULT;
+  uint8_t btnBackLong = BTN_DEFAULT;
+  uint8_t btnConfirmShort = BTN_DEFAULT;
+  uint8_t btnConfirmLong = BTN_DEFAULT;
+  uint8_t btnLeftShort = BTN_DEFAULT;
+  uint8_t btnLeftLong = BTN_DEFAULT;
+  uint8_t btnRightShort = BTN_DEFAULT;
+  uint8_t btnRightLong = BTN_DEFAULT;
   // Power double click (see hasPowerDoubleClick()); Ignore disables the
   // single-click delay.
   uint8_t doublePwrBtn = defaultDoublePwrBtn();
@@ -324,7 +358,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint8_t frontButtonLeft = FRONT_HW_LEFT;
   uint8_t frontButtonRight = FRONT_HW_RIGHT;
   // Reader font settings
-  uint8_t fontFamily = NOTOSANS;
+  uint8_t fontFamily = LIBRON;
   // Point size of the reader font. Only sizes the active family actually ships
   // are selectable; SdCardFontSystem::ensureLoaded() snaps this to the nearest
   // available size (and persists the snap) whenever the family changes.
@@ -472,7 +506,10 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
     return (BoardConfig::isX4Pro() || BoardConfig::isEegoA4()) ? PWR_FRONTLIGHT : IGNORE;
   }
   uint16_t getPowerButtonDuration() const {
-    if (shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP) return 10;
+    if (shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP &&
+        (longPwrBtn == CrossPointSettings::BTN_SLEEP || longPwrBtn == CrossPointSettings::BTN_DEFAULT)) {
+      return 10;
+    }
     // EEGO A4: the hold must last 400 ms longer.
     return PowerButtonInput::LONG_PRESS_MS + (BoardConfig::isEegoA4() ? 400 : 0);
   }

@@ -29,11 +29,19 @@
 inline SettingInfo buildFontFamilySetting(const SdCardFontRegistry* registry) {
   // The render code checks enumStringValues first, then enumValues, so with SD
   // fonts present every option (built-in first) is listed as a string.
+  static constexpr StrId BUILTIN_FONT_LABELS[CrossPointSettings::BUILTIN_FONT_COUNT] = {
+      StrId::STR_FONT_LIBRON,
+      StrId::STR_FONT_NEWSREADER,
+      StrId::STR_FONT_ATKINSON,
+      StrId::STR_FONT_INTER,
+  };
   std::vector<std::string> allStringValues;
   if (registry && registry->getFamilyCount() > 0) {
     const auto& families = registry->getFamilies();
     allStringValues.reserve(CrossPointSettings::BUILTIN_FONT_COUNT + families.size());
-    allStringValues.push_back(I18N.get(StrId::STR_NOTO_SANS));
+    for (const StrId id : BUILTIN_FONT_LABELS) {
+      allStringValues.push_back(I18N.get(id));
+    }
     std::transform(families.begin(), families.end(), std::back_inserter(allStringValues),
                    [](const SdCardFontFamilyInfo& f) { return f.name; });
   }
@@ -41,7 +49,7 @@ inline SettingInfo buildFontFamilySetting(const SdCardFontRegistry* registry) {
   SettingInfo s;
   s.nameId = StrId::STR_FONT_FAMILY;
   s.type = SettingType::ENUM;
-  s.enumValues = {StrId::STR_NOTO_SANS};
+  s.enumValues = {StrId::STR_FONT_LIBRON, StrId::STR_FONT_NEWSREADER, StrId::STR_FONT_ATKINSON, StrId::STR_FONT_INTER};
   s.enumStringValues = std::move(allStringValues);
   s.key = "fontFamily";
   s.category = StrId::STR_CAT_READER;
@@ -169,7 +177,7 @@ inline SettingInfo buildDictionarySetting(const std::vector<DictionaryEntry>& di
 }
 
 inline std::vector<StrId> buildLongPressMenuValues() {
-  std::vector<StrId> values = {StrId::STR_KOSYNC, StrId::STR_DISABLED, StrId::STR_BOOKMARK_OPTION,
+  std::vector<StrId> values = {StrId::STR_READWISE_SYNC, StrId::STR_DISABLED, StrId::STR_BOOKMARK_OPTION,
                                StrId::STR_DICTIONARY};
   values.reserve(CrossPointSettings::LONG_PRESS_MENU_FUNCTION_COUNT);
   if (BoardConfig::hasHomeKey()) values.push_back(StrId::STR_READER_MENU);
@@ -223,7 +231,7 @@ inline std::vector<ShortPowerButtonOption> shortPowerButtonOptions() {
   // EEGO A4 offers them on the power button as well.
   if (BoardConfig::hasTouch() && (!BoardConfig::hasHomeKey() || BoardConfig::isEegoA4())) {
     options.push_back({StrId::STR_BOOKMARK_OPTION, CrossPointSettings::PWR_BOOKMARK});
-    options.push_back({StrId::STR_KOSYNC, CrossPointSettings::PWR_SYNC});
+    options.push_back({StrId::STR_READWISE_SYNC, CrossPointSettings::PWR_SYNC});
     options.push_back({StrId::STR_READER_MENU, CrossPointSettings::PWR_READER_MENU});
   }
   return options;

@@ -16,18 +16,17 @@
 
 #include "AboutActivity.h"
 #include "BleSettingsActivity.h"
+#include "ButtonCustomizationActivity.h"
 #include "ButtonRemapActivity.h"
 #include "ClearCacheActivity.h"
 #include "ClockSettingsActivity.h"
 #include "CrossPointSettings.h"
 #include "FontDownloadActivity.h"
 #include "HomeButtonSettingsActivity.h"
-#include "KOReaderSettingsActivity.h"
 #include "KeyboardLayoutsActivity.h"
 #include "LanguageSelectActivity.h"
 #include "MappedInputManager.h"
-#include "OpdsServerListActivity.h"
-#include "OtaUpdateActivity.h"
+#include "ReadwiseSettingsActivity.h"
 #include "SdCardFontSystem.h"
 #include "SdFirmwareUpdateActivity.h"
 #include "SettingsList.h"
@@ -45,6 +44,14 @@
 namespace fui = freeink::ui;
 
 namespace {
+const char* uiFontDisplayName(const char* name) {
+  if (!name || !name[0] || strcmp(name, "Libron") == 0) return tr(STR_FONT_LIBRON);
+  if (strcmp(name, "Newsreader") == 0) return tr(STR_FONT_NEWSREADER);
+  if (strcmp(name, "Atkinson Hyperlegible Next") == 0) return tr(STR_FONT_ATKINSON);
+  if (strcmp(name, "Inter") == 0) return tr(STR_FONT_INTER);
+  return name;
+}
+
 // Shared-list filtering for this board; false drops the row from the device UI
 // (it stays in the shared list for the web settings API).
 SettingsSection sectionFor(const SettingInfo& setting);
@@ -142,6 +149,7 @@ void SettingsActivity::rebuildSettings() {
   addAction(SettingsSection::Reader, StrId::STR_MANAGE_FONTS, SettingAction::DownloadFonts);
   if (section == SettingsSection::Controls) {
     if (controlsGroup == ControlsGroup::Root) {
+      addAction(section, StrId::STR_BUTTON_CUSTOMIZATION, SettingAction::ButtonCustomization);
       if (BoardConfig::hasHomeKey()) {
         addAction(section, StrId::STR_HOME_BUTTON, SettingAction::HomeButton);
       }
@@ -194,20 +202,15 @@ void SettingsActivity::rebuildSettings() {
 
   addAction(SettingsSection::Library, StrId::STR_LIBRARY_REBUILD, SettingAction::RefreshLibrary);
 
+  addAction(SettingsSection::Network, StrId::STR_READWISE_LOGIN, SettingAction::ReadwiseLogin);
   addAction(SettingsSection::Network, StrId::STR_WIFI_NETWORKS, SettingAction::Network);
   if (bleturner::status().compiledIn) {
     addAction(SettingsSection::Network, StrId::STR_BT_PAGE_TURNER, SettingAction::Bluetooth);
   }
-  addAction(SettingsSection::Network, StrId::STR_KOREADER_SYNC, SettingAction::KOReaderSync);
-  addAction(SettingsSection::Network, StrId::STR_OPDS_SERVERS, SettingAction::OPDSBrowser);
-  addAction(SettingsSection::Network, StrId::STR_PLUGINS, SettingAction::Plugins);
 
-  // OTA fetches this board's own release asset (see OtaUpdater); boards whose
-  // asset isn't published yet just report no update available. The Picco's
-  // stock layout has one app slot (partitions_picco.csv), so it cannot update
-  // itself either way.
+  // Picco's stock layout has one app slot (partitions_picco.csv), so SD updates
+  // apply to multi-slot boards only.
   if (!BoardConfig::isPicco()) {
-    addAction(SettingsSection::General, StrId::STR_CHECK_UPDATES, SettingAction::CheckForUpdates);
     addAction(SettingsSection::General, StrId::STR_SD_FIRMWARE_UPDATE, SettingAction::SdFirmwareUpdate);
   }
   addAction(SettingsSection::General, StrId::STR_ABOUT, SettingAction::About);
@@ -412,11 +415,11 @@ void SettingsActivity::toggleSelectedSetting() {
           LOG_ERR("SETTINGS", "OOM: ClockSettingsActivity");
         }
         break;
-      case SettingAction::KOReaderSync:
-        startActivityForResult(std::make_unique<KOReaderSettingsActivity>(renderer, mappedInput), resultHandler);
+      case SettingAction::ReadwiseLogin:
+        startActivityForResult(std::make_unique<ReadwiseSettingsActivity>(renderer, mappedInput), resultHandler);
         break;
-      case SettingAction::OPDSBrowser:
-        startActivityForResult(std::make_unique<OpdsServerListActivity>(renderer, mappedInput), resultHandler);
+      case SettingAction::ButtonCustomization:
+        startActivityForResult(std::make_unique<ButtonCustomizationActivity>(renderer, mappedInput), resultHandler);
         break;
       case SettingAction::Network: {
         auto activity = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, false);
@@ -465,9 +468,6 @@ void SettingsActivity::toggleSelectedSetting() {
         requestUpdate();
         break;
       }
-      case SettingAction::CheckForUpdates:
-        startActivityForResult(std::make_unique<OtaUpdateActivity>(renderer, mappedInput), resultHandler);
-        break;
       case SettingAction::SdFirmwareUpdate:
         startActivityForResult(std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInput), resultHandler);
         break;
@@ -498,40 +498,62 @@ void SettingsActivity::toggleSelectedSetting() {
         break;
       case SettingAction::UiFont: {
         const auto& families = sdFontSystem.registry().getFamilies();
+        const size_t builtinCount = sdFontSystem.builtinUiFontCount();
         std::vector<std::string> options;
-        options.reserve(families.size() + 1);
-        options.emplace_back(tr(STR_DEFAULT_VALUE));
+        std::vector<std::string> optionKeys;
+        options.reserve(families.size() + builtinCount);
+        optionKeys.reserve(families.size() + builtinCount);
+
+        char defaultLabel[64];
+        snprintf(defaultLabel, sizeof(defaultLabel), tr(STR_UI_FONT_DEFAULT_FORMAT), tr(STR_FONT_LIBRON));
+        options.emplace_back(defaultLabel);
+        optionKeys.emplace_back("");
         int current = 0;
+
+        for (size_t i = 1; i < builtinCount; ++i) {
+          const char* bName = sdFontSystem.builtinUiFontName(i);
+          if (!bName || !bName[0]) continue;
+          if (strcmp(bName, sdFontSystem.activeUiFontName()) == 0) current = static_cast<int>(options.size());
+          options.emplace_back(uiFontDisplayName(bName));
+          optionKeys.emplace_back(bName);
+        }
+
         for (const auto& fam : families) {
           if (!SdCardFontSystem::supportsUiFont(fam)) continue;
+          if (sdFontSystem.isBuiltinUiFontName(fam.name)) continue;
           if (fam.name == sdFontSystem.activeUiFontName()) current = static_cast<int>(options.size());
           options.push_back(fam.name);
+          optionKeys.push_back(fam.name);
         }
-        optionPopup.show(StrId::STR_UI_FONT, std::move(options), current, [this](const int idx) {
-          const char* name = idx == 0 ? "" : optionPopup.optionLabel(idx);
-          bool applied;
-          {
-            RenderLock lock;
-            if (strcmp(name, sdFontSystem.activeUiFontName()) == 0 && strcmp(name, SETTINGS.uiFontFamilyName) == 0)
-              return;
-            char previous[sizeof(SETTINGS.uiFontFamilyName)];
-            snprintf(previous, sizeof(previous), "%s", sdFontSystem.activeUiFontName());
-            applied = sdFontSystem.applyUiFont(renderer, name);
-            if (!applied && previous[0] != '\0') sdFontSystem.applyUiFont(renderer, previous);
-            resetUi();
-            if (!applied) {
-              const char* const errorOptions[] = {tr(STR_OK_BUTTON)};
-              optionPopup.showMessage("", tr(STR_UI_FONT_LOAD_FAILED), errorOptions, 1, 0, nullptr);
-              redrawFontPopupBackground = true;
-            }
-          }
-          if (!applied) return;
-          if (strcmp(name, SETTINGS.uiFontFamilyName) != 0) {
-            snprintf(SETTINGS.uiFontFamilyName, sizeof(SETTINGS.uiFontFamilyName), "%s", name);
-            SETTINGS.saveToFile();
-          }
-          rebuildSettings();
-        });
+
+        optionPopup.show(StrId::STR_UI_FONT, std::move(options), current,
+                         [this, optionKeys = std::move(optionKeys)](const int idx) {
+                           if (idx < 0 || static_cast<size_t>(idx) >= optionKeys.size()) return;
+                           const char* name = optionKeys[idx].c_str();
+                           bool applied;
+                           {
+                             RenderLock lock;
+                             if (strcmp(name, sdFontSystem.activeUiFontName()) == 0 &&
+                                 strcmp(name, SETTINGS.uiFontFamilyName) == 0)
+                               return;
+                             char previous[sizeof(SETTINGS.uiFontFamilyName)];
+                             snprintf(previous, sizeof(previous), "%s", sdFontSystem.activeUiFontName());
+                             applied = sdFontSystem.applyUiFont(renderer, name);
+                             if (!applied && previous[0] != '\0') sdFontSystem.applyUiFont(renderer, previous);
+                             resetUi();
+                             if (!applied) {
+                               const char* const errorOptions[] = {tr(STR_OK_BUTTON)};
+                               optionPopup.showMessage("", tr(STR_UI_FONT_LOAD_FAILED), errorOptions, 1, 0, nullptr);
+                               redrawFontPopupBackground = true;
+                             }
+                           }
+                           if (!applied) return;
+                           if (strcmp(name, SETTINGS.uiFontFamilyName) != 0) {
+                             snprintf(SETTINGS.uiFontFamilyName, sizeof(SETTINGS.uiFontFamilyName), "%s", name);
+                             SETTINGS.saveToFile();
+                           }
+                           rebuildSettings();
+                         });
         requestUpdate();
         return;
       }
@@ -622,8 +644,7 @@ void SettingsActivity::openSleepTimeoutPicker() {
 
 std::string SettingsActivity::settingValueText(const SettingInfo& setting) {
   if (setting.action == SettingAction::UiFont) {
-    const char* name = sdFontSystem.activeUiFontName();
-    return name[0] == '\0' ? tr(STR_DEFAULT_VALUE) : name;
+    return uiFontDisplayName(sdFontSystem.activeUiFontName());
   }
   if (setting.action == SettingAction::Plugins) return SETTINGS.pluginsEnabled ? tr(STR_ENABLED) : tr(STR_DISABLED);
   if (setting.type == SettingType::ENUM && setting.valuePtr != nullptr) {

@@ -60,9 +60,16 @@
 #include "clippings/ClippingsManager.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
+#include "readwise/ReadwiseCredentialStore.h"
+#include "readwise/ReadwiseSessionQueue.h"
+#include "readwise/ReadwiseSyncEngine.h"
+#include "ReadwiseSyncActivity.h"
 #include "sync/SyncEngine.h"
 #include "util/BookmarkUtil.h"
 #include "util/ButtonNavigator.h"
+
+extern void requestDeepSleep();
+extern void toggleFrontlight();
 #include "util/ScreenshotUtil.h"
 
 namespace {
@@ -215,8 +222,16 @@ void moveFinishedBookToReadFolder(const std::string& srcPath, const std::string&
     LOG_ERR("ERS", "Failed to move bookmarks %s -> %s (non-fatal)", oldBookmarkPath.c_str(), newBookmarkPath.c_str());
   }
 
+  const std::string oldSidecarPath = readwise::sidecarPathForBook(srcPath);
+  const std::string newSidecarPath = readwise::sidecarPathForBook(dstPath);
+  if (Storage.exists(oldSidecarPath.c_str()) && !Storage.exists(newSidecarPath.c_str())) {
+    Storage.rename(oldSidecarPath.c_str(), newSidecarPath.c_str());
+  }
+
   RECENT_BOOKS.updatePath(srcPath, dstPath, oldCachePath, cacheMoved ? newCachePath : oldCachePath);
   syncEngine::sleepBookMoved(srcPath, dstPath);
+  readwise::sleepBookMoved(srcPath, dstPath);
+  readwise::renamePendingHighlightBook(srcPath, dstPath);
   if (APP_STATE.openEpubPath == srcPath) {
     APP_STATE.openEpubPath = dstPath;
     APP_STATE.saveToFile();
@@ -706,6 +721,7 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
         chapterTitle.c_str(), paragraphIndex, clipping.text, layoutSignature, clipping.startOffset, clipping.endOffset);
     bool exported = false;
     if (addResult == ClippingStore::AddResult::Added) {
+      readwise::notePendingHighlightBook(epub->getPath());
       exported = ClippingsManager::saveClipping(bookTitle, author, chapterTitle, startPage + 1, clipping.text);
     }
     clippingMessage = addResult == ClippingStore::AddResult::LimitReached ? StrId::STR_CLIPPING_LIMIT_REACHED
@@ -786,6 +802,7 @@ void EpubReaderActivity::loop() {
   }
 
   rememberBookOnceRendered();
+  flushRwCheckpointIfDue();
 
   // The radio stopped for a chapter build: once the render task has let go of the lock, that page
   // is on screen; once the build tick below has finished the chapter, no parser is left alive and
@@ -951,6 +968,9 @@ void EpubReaderActivity::loop() {
     return;
   }
   const bool endOfBookMenuOpen = endOfBookMenuActive();
+  if (!endOfBookMenuOpen && handleCustomButtons()) {
+    return;
+  }
 
   const unsigned long confirmHoldMs = confirmLongPressThreshold();
   // wasLongPressed() suppresses the release that follows it, so leave it unpolled while
@@ -1423,7 +1443,7 @@ unsigned long EpubReaderActivity::confirmLongPressThreshold() const {
     case CrossPointSettings::LP_MENU_FOOTNOTES:
       return ReaderUtils::BOOKMARK_HOLD_MS;
     case CrossPointSettings::LP_MENU_KOSYNC:
-      return KOREADER_STORE.hasCredentials() ? ReaderUtils::GO_HOME_MS : 0;
+      return READWISE_STORE.hasToken() ? ReaderUtils::GO_HOME_MS : 0;
     case CrossPointSettings::LP_MENU_READER_MENU:
     case CrossPointSettings::LP_MENU_DISABLED:
     default:
@@ -1431,66 +1451,198 @@ unsigned long EpubReaderActivity::confirmLongPressThreshold() const {
   }
 }
 
-bool EpubReaderActivity::launchKOReaderSync() {
-  flushReaderSession();
-
-  // Without a KOReader server the sync activity only brings the device online
-  // and drains that outbox; a failed join exits back to the reader with the
-  // events still queued.
-  if (!KOREADER_STORE.hasCredentials()) {
-    activityManager.replaceActivity(std::make_unique<KOReaderSyncActivity>(
-        renderer, mappedInput, epub->getPath(), getCurrentPosition(), SavedProgressPosition{}, "",
-        /*pluginEventsOnly=*/true));
-    return true;
+std::string EpubReaderActivity::getBookIsbn() const {
+  if (!epub) return "";
+  Epub::SyncMetadata meta;
+  if (epub->loadSyncMetadata(meta)) {
+    return meta.isbn;
   }
+  return "";
+}
+
+bool EpubReaderActivity::executeCustomButtonAction(const uint8_t action) {
+  switch (action) {
+    case CrossPointSettings::BTN_DEFAULT:
+      return false;
+    case CrossPointSettings::BTN_DISABLED:
+      return true;
+    case CrossPointSettings::BTN_SLEEP:
+      requestDeepSleep();
+      return true;
+    case CrossPointSettings::BTN_NEXT_PAGE: {
+      if (!section) {
+        requestUpdate();
+        return true;
+      }
+      const bool succeeded = pageTurn(true);
+      notePageTurn(true, succeeded);
+      requestUpdate();
+      return true;
+    }
+    case CrossPointSettings::BTN_PREV_PAGE: {
+      if (!section) {
+        requestUpdate();
+        return true;
+      }
+      const bool succeeded = pageTurn(false);
+      notePageTurn(false, succeeded);
+      requestUpdate();
+      return true;
+    }
+    case CrossPointSettings::BTN_NEXT_CHAPTER: {
+      const bool succeeded = skipPages(1);
+      notePageTurn(false, succeeded);
+      requestUpdate();
+      return true;
+    }
+    case CrossPointSettings::BTN_PREV_CHAPTER: {
+      const bool succeeded = skipPages(-1);
+      notePageTurn(false, succeeded);
+      requestUpdate();
+      return true;
+    }
+    case CrossPointSettings::BTN_READER_MENU:
+      if (usesToolbarMenu() && section) {
+        pendingManualTurn = 0;
+        openOverlay(Overlay::Toolbar);
+      } else {
+        openReaderMenu();
+      }
+      return true;
+    case CrossPointSettings::BTN_SYNC_READWISE:
+      return launchKOReaderSync();
+    case CrossPointSettings::BTN_HIGHLIGHT:
+      startClipSelection();
+      return true;
+    case CrossPointSettings::BTN_BOOKMARK:
+      addBookmark();
+      showBookmarkMessage = true;
+      bookmarkMessageTime = millis();
+      requestUpdate();
+      return true;
+    case CrossPointSettings::BTN_DICTIONARY:
+      openDictionaryWordSelect();
+      return true;
+    case CrossPointSettings::BTN_FOOTNOTES:
+      if (footnoteDepth > 0) {
+        restoreSavedPosition();
+      } else {
+        openFootnoteSelect(false);
+      }
+      return true;
+    case CrossPointSettings::BTN_FORCE_REFRESH:
+      handleForcedRefresh();
+      return true;
+    case CrossPointSettings::BTN_ROTATE_SCREEN: {
+      const uint8_t nextOri = static_cast<uint8_t>((SETTINGS.orientation + 1) % CrossPointSettings::ORIENTATION_COUNT);
+      applyOrientation(nextOri);
+      requestUpdate();
+      return true;
+    }
+    case CrossPointSettings::BTN_TOGGLE_FRONTLIGHT:
+      toggleFrontlight();
+      return true;
+    case CrossPointSettings::BTN_TOGGLE_NIGHT_MODE:
+      SETTINGS.screenInverted = SETTINGS.screenInverted == 0 ? 1 : 0;
+      SETTINGS.saveToFile();
+      requestUpdate(true);
+      return true;
+    case CrossPointSettings::BTN_GO_HOME:
+      onGoHome();
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool EpubReaderActivity::handleCustomButtons() {
+  struct Binding {
+    MappedInputManager::Button btn;
+    uint8_t shortAction;
+    uint8_t longAction;
+  };
+  const Binding bindings[] = {
+      {MappedInputManager::Button::Up, SETTINGS.btnUpShort, SETTINGS.btnUpLong},
+      {MappedInputManager::Button::Down, SETTINGS.btnDownShort, SETTINGS.btnDownLong},
+      {MappedInputManager::Button::Back, SETTINGS.btnBackShort, SETTINGS.btnBackLong},
+      {MappedInputManager::Button::Confirm, SETTINGS.btnConfirmShort, SETTINGS.btnConfirmLong},
+      {MappedInputManager::Button::Left, SETTINGS.btnLeftShort, SETTINGS.btnLeftLong},
+      {MappedInputManager::Button::Right, SETTINGS.btnRightShort, SETTINGS.btnRightLong},
+  };
+
+  for (const auto& b : bindings) {
+    const bool hasShort = b.shortAction != CrossPointSettings::BTN_DEFAULT;
+    const bool hasLong = b.longAction != CrossPointSettings::BTN_DEFAULT;
+    if (!hasShort && !hasLong) continue;
+
+    // Never let physical Back customization hijack touch swipe-back gestures.
+    if (b.btn == MappedInputManager::Button::Back && mappedInput.wasBackGesture()) {
+      continue;
+    }
+
+    if (hasLong && mappedInput.wasLongPressed(b.btn, ReaderUtils::SKIP_HOLD_MS)) {
+      return executeCustomButtonAction(b.longAction);
+    }
+
+    // While a customized button is held down, absorb the frame so
+    // ReaderUtils::detectPageTurn() does not fire on button-down (when
+    // longPressButtonBehavior == OFF) or chapter-skip on PageBack/PageForward
+    // on the frame after a custom long press.
+    if (mappedInput.isPressed(b.btn)) {
+      return true;
+    }
+
+    if (mappedInput.wasReleased(b.btn)) {
+      if (hasShort) {
+        return executeCustomButtonAction(b.shortAction);
+      }
+      // Only long-press was customized and this was a short tap: fall through
+      // so the default short action executes normally.
+    }
+  }
+  return false;
+}
+
+bool EpubReaderActivity::launchKOReaderSync() {
+  if (!epub) return false;
 
   RenderLock renderLock;
-
+  flushReaderSession();
   const int currentPage = section ? section->currentPage : nextPageNumber;
   const int totalPages = section ? section->estimatedTotalPages() : cachedChapterTotalPageCount;
+  saveProgress(currentSpineIndex, currentPage, totalPages);
 
-  CrossPointPosition localPos = getCurrentPosition();
-  SavedProgressPosition localKoPos;
-  const int tocIdx = epub->getTocIndexForSpineIndex(currentSpineIndex);
-  std::string localChapterName = (tocIdx >= 0) ? epub->getTocItem(tocIdx).title : "";
   const std::string savedEpubPath = epub->getPath();
+  const std::string savedTitle = epub->getTitle();
+  const std::string savedAuthor = epub->getAuthor();
+  const float localProgress = std::clamp(static_cast<float>(getProgressBasisPoints()) / 10000.0f, 0.0f, 1.0f);
 
-  if (!saveProgress(currentSpineIndex, currentPage, totalPages)) {
-    LOG_ERR("KOSync", "Aborting sync because current progress could not be saved");
-    pendingSyncSaveError = true;
-    requestUpdate();
-    return true;
+  // Release chapter & font caches first so ISBN metadata lookup and TLS sync
+  // have ample contiguous DRAM on ESP32-C3 (Xteink X3).
+  if (section) {
+    nextPageNumber = section->currentPage;
   }
-
-  LOG_DBG("KOSync", "Releasing epub for sync (heap before: %u)", (unsigned)ESP.getFreeHeap());
-  {
-    if (section) {
-      nextPageNumber = section->currentPage;
-    }
-    discardOverlayPage();
-    ImageBlock::releaseRenderCache();
-    ImageBlock::setExtractor(nullptr, nullptr);
-    section.reset();
-    if (auto* fcm = renderer.getFontCacheManager()) {
-      fcm->releaseSdFontCaches();
-    }
-    // No rendering may run while the chapter mapper borrows the framebuffer.
-    {
-      GfxRenderer::FrameBufferLoan loan(renderer);
-      localKoPos = ProgressMapper::toSavedProgress(epub, localPos);
-    }
-    // The destructor can no longer save the back-stack once epub is gone.
-    if (footnoteDepth > 0) saveLinkStack();
-    rememberBookOnceRendered();
+  discardOverlayPage();
+  ImageBlock::releaseRenderCache();
+  ImageBlock::setExtractor(nullptr, nullptr);
+  section.reset();
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
+  }
+  if (footnoteDepth > 0) saveLinkStack();
+  rememberBookOnceRendered();
 #if CROSSPOINT_VECTOR_FONTS
-    bookFontSystem.close();
+  bookFontSystem.close();
 #endif
-    epub.reset();
+  std::string savedIsbn = rwCachedIsbn;
+  if (savedIsbn.empty()) {
+    GfxRenderer::FrameBufferLoan loan(renderer);
+    savedIsbn = getBookIsbn();
   }
-  LOG_DBG("KOSync", "Epub released (heap after: %u)", (unsigned)ESP.getFreeHeap());
+  epub.reset();
 
-  activityManager.replaceActivity(std::make_unique<KOReaderSyncActivity>(
-      renderer, mappedInput, savedEpubPath, localPos, std::move(localKoPos), std::move(localChapterName)));
+  activityManager.replaceActivity(std::make_unique<ReadwiseSyncActivity>(
+      renderer, mappedInput, savedEpubPath, savedTitle, savedAuthor, savedIsbn, localProgress));
   return true;
 }
 
@@ -2694,7 +2846,8 @@ std::string EpubReaderActivity::textRowName(int row) const {
 }
 
 std::string EpubReaderActivity::textRowValue(int row) const {
-  static constexpr StrId kFamily[] = {StrId::STR_NOTO_SANS};
+  static constexpr StrId kFamily[] = {StrId::STR_FONT_LIBRON, StrId::STR_FONT_NEWSREADER, StrId::STR_FONT_ATKINSON,
+                                      StrId::STR_FONT_INTER};
   switch (row) {
     case 0:
       if (SETTINGS.sdFontFamilyName[0] != '\0') return SETTINGS.sdFontFamilyName;
@@ -3516,17 +3669,17 @@ void EpubReaderActivity::restoreSavedPosition() {
 
 void EpubReaderActivity::prepareForSleep() {
   ReaderActivity::prepareForSleep();
-  if (!epub || !KOREADER_STORE.getSyncOnSleep() || !KOREADER_STORE.hasCredentials()) return;
+  if (!epub || !READWISE_STORE.getSyncOnSleep() || !READWISE_STORE.hasToken()) return;
   // Sync On Sleep runs after this activity is gone, so hand over the position now.
   // ActivityManager already holds the render lock here; taking it again would deadlock.
   CrossPointPosition position = getCurrentPosition();
   if (isAtEndOfBook() && epub->getSpineItemsCount() > 0) {
-    // The finished screen sits one past the last chapter, which has no size or XPath.
-    // Hand over the end of the last chapter instead.
     position = {epub->getSpineItemsCount() - 1, 1, 2};
     position.hasResolvedSpineIndex = true;
   }
-  syncEngine::noteSleepBook(epub->getPath(), position);
+  const float progressFraction =
+      isAtEndOfBook() ? 1.0f : std::clamp(static_cast<float>(getProgressBasisPoints()) / 10000.0f, 0.0f, 1.0f);
+  readwise::noteSleepBook(epub->getPath(), position, progressFraction);
 }
 
 void EpubReaderActivity::loadCachedBookmarks() {

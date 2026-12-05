@@ -1,6 +1,8 @@
 #include "LibraryListActivity.h"
 
 #include <BoardConfig.h>
+#include <Epub.h>
+#include <FontCacheManager.h>
 #include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
@@ -9,14 +11,22 @@
 #include <LibraryText.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <TrustedTime.h>
 #include <Utf8.h>
+#include <WiFi.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 
 #include "CrossPointSettings.h"
+#include "CrossPointState.h"
 #include "MappedInputManager.h"
 #include "RecentBooksStore.h"
+#include "SilentRestart.h"
+#include "activities/network/WifiSelectionActivity.h"
+#include "activities/reader/EpubReaderUtils.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UIScale.h"
@@ -25,6 +35,8 @@
 #include "components/icons/listIcons.h"
 #include "components/icons/search32.h"
 #include "fontIds.h"
+#include "readwise/ReadwiseClient.h"
+#include "readwise/ReadwiseCredentialStore.h"
 #include "util/BookCacheUtils.h"
 
 namespace fui = freeink::ui;
@@ -40,10 +52,16 @@ int bottomCornerClearance() {
 
 constexpr unsigned long LONG_PRESS_MS = 1000;
 
-constexpr int RECENT_TAB = 0;
-constexpr int TITLE_TAB = 1;
-constexpr int AUTHOR_TAB = 2;
-constexpr int TAB_SLOTS = AUTHOR_TAB + 1;
+// Two top-level Library subsections: Local books on the device and
+// Cloud books in Readwise Books that can be downloaded over Wi-Fi.
+constexpr int ON_DEVICE_TAB = 0;
+constexpr int READWISE_CLOUD_TAB = 1;
+constexpr int TAB_SLOTS = 2;
+
+constexpr uint8_t SORT_RECENT = 0;
+constexpr uint8_t SORT_TITLE = 1;
+constexpr uint8_t SORT_AUTHOR = 2;
+constexpr uint8_t SORT_MODE_COUNT = 3;
 
 constexpr bool isDescending(const library::SortOrder order) {
   return order == library::SortOrder::RecentDesc || order == library::SortOrder::TitleDesc ||
@@ -58,25 +76,31 @@ constexpr bool isAuthorSort(const library::SortOrder order) {
   return order == library::SortOrder::AuthorAsc || order == library::SortOrder::AuthorDesc;
 }
 
-constexpr library::SortOrder orderForTab(const int tab, const uint8_t descendingTabs) {
-  const bool descending = (descendingTabs & (1u << tab)) != 0;
-  if (tab == TITLE_TAB) return descending ? library::SortOrder::TitleDesc : library::SortOrder::TitleAsc;
-  if (tab == AUTHOR_TAB) return descending ? library::SortOrder::AuthorDesc : library::SortOrder::AuthorAsc;
+constexpr library::SortOrder orderForLocalSort(const uint8_t mode, const uint8_t descendingTabs) {
+  const bool descending = (descendingTabs & (1u << mode)) != 0;
+  if (mode == SORT_TITLE) return descending ? library::SortOrder::TitleDesc : library::SortOrder::TitleAsc;
+  if (mode == SORT_AUTHOR) return descending ? library::SortOrder::AuthorDesc : library::SortOrder::AuthorAsc;
   return descending ? library::SortOrder::RecentDesc : library::SortOrder::RecentAsc;
 }
 
 const char* tabLabelFor(const int tab) {
-  if (tab == TITLE_TAB) return tr(STR_LIBRARY_TAB_TITLE);
-  if (tab == AUTHOR_TAB) return tr(STR_LIBRARY_TAB_AUTHOR);
-  return tr(STR_LIBRARY_TAB_RECENT);
+  if (tab == READWISE_CLOUD_TAB) return tr(STR_LIBRARY_READWISE_BOOKS);
+  return tr(STR_LIBRARY_ON_DEVICE);
+}
+
+bool containsCaseInsensitive(const std::string& haystack, const std::string& needle) {
+  if (needle.empty()) return true;
+  auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(), [](char a, char b) {
+    return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+  });
+  return it != haystack.end();
 }
 
 }  // namespace
 
 LibraryListActivity::LibraryListActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
     : UiTabListActivity("Library", renderer, mappedInput, true) {
-  // Three short tab labels: a full-slot pill would stretch across a third of
-  // the screen, so cap it at the label plus padding (slots stay put).
+  // Two short tab labels (Local, Cloud): keep pill padding compact around each label.
   tabPillMaxPad = 16;
 }
 
@@ -121,6 +145,10 @@ void LibraryListActivity::onEnter() {
 
 void LibraryListActivity::onExit() {
   index.close();
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(false);
+    WiFi.mode(WIFI_OFF);
+  }
   Activity::onExit();
 }
 
@@ -155,15 +183,16 @@ int LibraryListActivity::selectedEntry() const {
 // list the reader narrowed down on purpose, and the ascending toggle asks for
 // oldest-first, which pinned fresh reads would contradict.
 int LibraryListActivity::pinnedCount() const {
+  if (isCloudTab()) return 0;
   if (openedOnly()) return pinnedTotal;
-  if (activeTabIndex != RECENT_TAB || !query.empty() || !isDescending(sortOrder)) return 0;
+  if (localSortMode != SORT_RECENT || !query.empty() || !isDescending(sortOrder)) return 0;
   return pinnedTotal;
 }
 
 // With the setting on, the unfiltered Recent tab is the store alone, in either
 // direction. Search still covers the whole index.
 bool LibraryListActivity::openedOnly() const {
-  return SETTINGS.libraryRecentOpenedOnly != 0 && activeTabIndex == RECENT_TAB && query.empty();
+  return !isCloudTab() && SETTINGS.libraryRecentOpenedOnly != 0 && localSortMode == SORT_RECENT && query.empty();
 }
 
 // Store book behind a pinned entry; the ascending toggle reads the store backwards.
@@ -244,6 +273,10 @@ void LibraryListActivity::openBookByPath(const std::string& path) {
 }
 
 void LibraryListActivity::activateIndex(const int index) {
+  if (isCloudTab()) {
+    activateCloudBook(index);
+    return;
+  }
   if (groupsCollapsed) {
     expandGroup(index);
   } else {
@@ -255,9 +288,15 @@ void LibraryListActivity::activateIndex(const int index) {
 // an active search is already a flat list the reader narrowed down on purpose
 // ("find it, hold it, delete it"). Unfiltered Title/Author lists keep
 // collapse-to-groups. The Recent shelf always opens the row options menu.
-bool LibraryListActivity::deleteEligible() const { return !groupsCollapsed && (!query.empty() || !groupable()); }
+bool LibraryListActivity::deleteEligible() const {
+  return !isCloudTab() && !groupsCollapsed && (!query.empty() || !groupable());
+}
 
 void LibraryListActivity::onRowLongPress(const int index) {
+  if (isCloudTab()) {
+    ensureCloudBooksLoaded(true);
+    return;
+  }
   if (isRecentSort(sortOrder)) {
     showRecentBookOptions(index);
   } else if (deleteEligible()) {
@@ -344,6 +383,10 @@ void LibraryListActivity::swipeDelete(const int entry) {
 // wants the card to itself, and the render task must not read the index (or
 // the filter) around it.
 void LibraryListActivity::promptRebuildIndex() {
+  if (isCloudTab()) {
+    ensureCloudBooksLoaded(true);
+    return;
+  }
   RenderLock lock(*this);
   GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
   index.close();
@@ -467,7 +510,7 @@ void LibraryListActivity::openSearch() {
     query = std::get<KeyboardResult>(result.data).text;
     applyFilter();
     auto& nav = activeNav();
-    if (!query.empty() && filteredCount == 0 && !degraded) {
+    if (!query.empty() && bookRowCount() == 0 && !degraded) {
       // Up from the tab bar reopens Search even with no results.
       nav.selected = 0;
     } else {
@@ -495,22 +538,43 @@ void LibraryListActivity::selectTab(const int index, const bool toggleIfActive) 
   closeSwipeDelete();
 #endif
   if (index < 0 || index >= TAB_SLOTS) return;
-  if (toggleIfActive && index == activeTab()) descendingTabs ^= static_cast<uint8_t>(1u << index);
-  sortOrder = orderForTab(index, descendingTabs);
-  // The filter and the overlap rows hold positions in the old order, so they
-  // must be rebuilt.
-  applyFilter();
+  const bool wasActive = (index == activeTab());
   activeTabIndex = index;
+
+  if (isCloudTab()) {
+    groupsCollapsed = false;
+    auto& nav = activeNav();
+    nav.selected = 0;
+    nav.top = 0;
+    ensureCloudBooksLoaded(toggleIfActive && wasActive);
+    requestUpdate(true);
+    return;
+  }
+
+  if (toggleIfActive && wasActive) {
+    // Tapping the active Local tab cycles Recent -> Title -> Author sort.
+    localSortMode = static_cast<uint8_t>((localSortMode + 1) % SORT_MODE_COUNT);
+  }
+  sortOrder = orderForLocalSort(localSortMode, descendingTabs);
+  applyFilter();
   refreshOverlap();
-  // Tab changes happen only while the bar owns focus. A tab's remembered row
-  // must not pull focus back into the list after the switch.
   auto& nav = activeNav();
   nav.selected = 0;
   nav.top = 0;
   requestUpdate();
 }
 
-void LibraryListActivity::toggleSortDirection() { selectTab(activeTab(), true); }
+void LibraryListActivity::toggleSortDirection() {
+  if (isCloudTab()) {
+    ensureCloudBooksLoaded(true);
+    return;
+  }
+  descendingTabs ^= static_cast<uint8_t>(1u << localSortMode);
+  sortOrder = orderForLocalSort(localSortMode, descendingTabs);
+  applyFilter();
+  refreshOverlap();
+  requestUpdate();
+}
 
 int LibraryListActivity::tabCount() const { return TAB_SLOTS; }
 
@@ -519,11 +583,14 @@ int LibraryListActivity::activeTab() const { return activeTabIndex; }
 const char* LibraryListActivity::tabLabel(const int index) const { return tabLabelFor(index); }
 
 fui::TabIndicator LibraryListActivity::tabIndicator(const int index) const {
-  if (index != activeTab()) return fui::TabIndicator::None;
+  if (index != activeTab() || isCloudTab()) return fui::TabIndicator::None;
   return isDescending(sortOrder) ? fui::TabIndicator::Down : fui::TabIndicator::Up;
 }
 
 int LibraryListActivity::bookRowCount() const {
+  if (isCloudTab()) {
+    return query.empty() ? static_cast<int>(cloudBooks.size()) : static_cast<int>(cloudFiltered.size());
+  }
   if (!query.empty()) return static_cast<int>(filteredCount);
   if (openedOnly()) return pinnedTotal;
   // Pinned books already in the index are skipped below the pins, not doubled;
@@ -552,7 +619,9 @@ int LibraryListActivity::rowFor(const int entry) const {
   return row;
 }
 
-bool LibraryListActivity::groupable() const { return !degraded && !isRecentSort(sortOrder) && bookRowCount() > 0; }
+bool LibraryListActivity::groupable() const {
+  return !isCloudTab() && !degraded && !isRecentSort(sortOrder) && bookRowCount() > 0;
+}
 
 uint32_t LibraryListActivity::titleInitialFor(const int entry) {
   const uint16_t ordinal = index.ordinalForRow(sortOrder, static_cast<uint16_t>(rowFor(entry)));
@@ -640,6 +709,7 @@ void LibraryListActivity::restoreExpandedList() {
 // array is allocated once with the exact upper bound and fails back to an
 // explicit message rather than letting vector growth abort the firmware.
 void LibraryListActivity::applyFilter() {
+  rebuildCloudFilter();
   groupsCollapsed = false;
   groupCount = 0;
   filtered.reset();
@@ -774,7 +844,9 @@ bool LibraryListActivity::handleButtons() {
   // the freshly opened confirmation and select its default.
   if (mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, LONG_PRESS_MS)) {
     if (tabsFocused()) {
-      if (!degraded) toggleSortDirection();
+      if (!degraded || isCloudTab()) toggleSortDirection();
+    } else if (isCloudTab()) {
+      onRowLongPress(selectedEntry());
     } else if (isRecentSort(sortOrder)) {
       showRecentBookOptions(selectedEntry());
     } else if (deleteEligible()) {
@@ -846,8 +918,9 @@ void LibraryListActivity::navigateButtons() {
 void LibraryListActivity::buildRows(UiScreen& screen) {
   auto& nav = activeNav();
   const int count = listCount();
-  const bool authorGrouped = isAuthorSort(sortOrder);
-  const bool grouped = !isRecentSort(sortOrder);
+  const bool cloud = isCloudTab();
+  const bool authorGrouped = !cloud && isAuthorSort(sortOrder);
+  const bool grouped = !cloud && !isRecentSort(sortOrder);
 
   fui::ListProps props;
   props.count = static_cast<uint16_t>(count);
@@ -865,6 +938,7 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
   const size_t cap = static_cast<size_t>(nav.visibleRows > 0 ? nav.visibleRows : 1) + 1;
   if (winTitles.size() < cap) winTitles.resize(cap);
   if (winAuthors.size() < cap) winAuthors.resize(cap);
+  if (winValues.size() < cap) winValues.resize(cap);
   if (!groupsCollapsed && winHeaders.size() < cap) winHeaders.resize(cap);
   winItems.clear();
   if (winItems.capacity() < cap) winItems.reserve(cap);
@@ -872,6 +946,7 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
   int rows = 0;
   int headers = 0;
   uint32_t previousInitial = 0;
+  bool prevInReading = false;
   std::string rowFile;
   rowFile.reserve(128);
   // Capture this after syncTabListViewport(), which may clamp nav.top.
@@ -879,8 +954,32 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
   for (int entry = windowStart; entry < count && rows < static_cast<int>(cap); entry++) {
     std::string& title = winTitles[static_cast<size_t>(rows)];
     std::string& author = winAuthors[static_cast<size_t>(rows)];
+    std::string& badge = winValues[static_cast<size_t>(rows)];
+    badge.clear();
     fui::ListItem item;
-    if (groupsCollapsed) {
+    if (cloud) {
+      const size_t ci = query.empty() ? static_cast<size_t>(entry) : static_cast<size_t>(cloudFiltered[entry]);
+      if (ci >= cloudBooks.size()) continue;
+      const auto& cb = cloudBooks[ci];
+      const bool inReading = readwise::isCurrentlyReading(cb);
+      if (rows == 0 || inReading != prevInReading) {
+        item.sectionHeading = inReading ? tr(STR_CLOUD_SECTION_READING) : tr(STR_LIBRARY);
+      }
+      prevInReading = inReading;
+      title = cb.title;
+      author = cb.author;
+      if (cb.readingProgress > 0.005f) {
+        char pct[16];
+        snprintf(pct, sizeof(pct), "%d%%", static_cast<int>(std::round(cb.readingProgress * 100.0f)));
+        if (!author.empty()) author += " · ";
+        author += pct;
+      }
+      const bool downloaded = !cb.localPath.empty();
+      badge = downloaded ? tr(STR_READWISE_DOWNLOADED) : tr(STR_READWISE_CLOUD);
+      if (!author.empty()) item.subtitle = author.c_str();
+      item.value = badge.c_str();
+      item.icon = listIconFor(UITheme::getFileIcon("book.epub"), 32);
+    } else if (groupsCollapsed) {
       const int bookEntry = groupStarts[entry];
       if (authorGrouped) {
         rowTextFor(bookEntry, title, author);
@@ -912,7 +1011,7 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
 
     item.label = title.c_str();
     // Group headings stay bare; every book row gets its file-type icon.
-    if (!groupsCollapsed && !rowFile.empty()) item.icon = listIconFor(UITheme::getFileIcon(rowFile), 32);
+    if (!cloud && !groupsCollapsed && !rowFile.empty()) item.icon = listIconFor(UITheme::getFileIcon(rowFile), 32);
     item.actionValue = static_cast<int16_t>(entry);
     winItems.push_back(item);
     rows++;
@@ -922,19 +1021,9 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
   props.itemsWindowFirst = static_cast<uint16_t>(windowStart);
   props.itemsWindowCount = static_cast<uint16_t>(winItems.size());
 #if FREEINK_CAP_TOUCH
-  configureSwipeDelete(screen, props);
+  if (!cloud) configureSwipeDelete(screen, props);
 #endif
   screen.list(props);
-#if defined(ENABLE_SERIAL_LOG) && LOG_LEVEL >= 2
-  const int next = nav.drawnRows;
-  const auto body = screen.body();
-  LOG_DBG("LIB", "page tab=%d top=%d full=%d loaded=%d body=%d..%d next=%d title=%s", activeTabIndex, windowStart,
-          nav.drawnRows, rows, body.y, body.bottom(),
-          next < rows ? winItems[static_cast<size_t>(next)].actionValue : -1,
-          next < rows ? winItems[static_cast<size_t>(next)].label : "<none>");
-  LOG_DBG("LIB", "page first=%d title=%s", rows > 0 ? winItems[0].actionValue : -1,
-          rows > 0 ? winItems[0].label : "<none>");
-#endif
 }
 
 void LibraryListActivity::formatInitialHeading(uint32_t initial, std::string& out) {
@@ -1016,7 +1105,15 @@ void LibraryListActivity::buildScreen(UiScreen& screen) {
   if (!degraded) buildTabBar(screen);
   if (bookRowCount() == 0) {
     const char* message = tr(STR_LIBRARY_NO_RESULTS);
-    if (filterFailed) {
+    if (isCloudTab()) {
+      if (!READWISE_STORE.hasToken()) {
+        message = tr(STR_READWISE_SIGN_IN_HINT);
+      } else if (!cloudStatusMessage.empty()) {
+        message = cloudStatusMessage.c_str();
+      } else if (query.empty()) {
+        message = tr(STR_READWISE_NO_CLOUD_BOOKS);
+      }
+    } else if (filterFailed) {
       message = tr(STR_LIBRARY_SEARCH_UNAVAILABLE);
     } else if (openedOnly() && index.bookCount() > 0) {
       message = tr(STR_LIBRARY_NO_OPENED);
@@ -1060,11 +1157,11 @@ const char* LibraryListActivity::headerTitle() const {
 void LibraryListActivity::drawHoldHelp() const {
   if (mappedInput.hasTouch() || groupsCollapsed) return;
   const char* help = nullptr;
-  if (tabsFocused() && !degraded)
+  if (tabsFocused() && !degraded && !isCloudTab())
     help = tr(STR_LIBRARY_HOLD_SORT);
-  else if (!tabsFocused() && isRecentSort(sortOrder) && listCount() > 0)
+  else if (!tabsFocused() && !isCloudTab() && isRecentSort(sortOrder) && listCount() > 0)
     help = tr(STR_LIBRARY_HOLD_OPTIONS);  // recent rows: hold opens the row menu
-  else if (!tabsFocused() && deleteEligible() && listCount() > 0)
+  else if (!tabsFocused() && !isCloudTab() && deleteEligible() && listCount() > 0)
     help = tr(STR_HOLD_OPEN_TO_DELETE);
   else if (!tabsFocused() && groupable())
     help = tr(STR_LIBRARY_HOLD_GROUPS);
@@ -1097,4 +1194,222 @@ void LibraryListActivity::drawFooter() {
   const auto labels = mappedInput.mapLabels(backLabel, tabsFocused() ? tr(STR_TOGGLE) : confirmLabel,
                                             canSearch ? tr(STR_SEARCH) : tr(STR_DIR_UP), tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+}
+
+void LibraryListActivity::rebuildCloudFilter() {
+  cloudFiltered.clear();
+  if (query.empty()) return;
+  for (size_t i = 0; i < cloudBooks.size(); ++i) {
+    if (containsCaseInsensitive(cloudBooks[i].title, query) || containsCaseInsensitive(cloudBooks[i].author, query)) {
+      cloudFiltered.push_back(static_cast<uint16_t>(i));
+    }
+  }
+}
+
+void LibraryListActivity::ensureCloudBooksLoaded(const bool forceRefresh) {
+  if (!READWISE_STORE.hasToken()) {
+    cloudBooks.clear();
+    cloudFiltered.clear();
+    cloudStatusMessage = tr(STR_READWISE_SIGN_IN_HINT);
+    return;
+  }
+
+  if (!cloudLoadedFromCache) {
+    cloudLoadedFromCache = true;
+    readwise::loadCloudLibraryCache(cloudBooks);
+    readwise::sortCloudBooks(cloudBooks);
+    rebuildCloudFilter();
+  }
+
+  if (!forceRefresh && cloudRefreshedThisVisit) return;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    fetchCloudBooksNow();
+    return;
+  }
+
+  // If offline and either user requested refresh or we have no cached books yet,
+  // prompt Wi-Fi selection so they can browse & download from Readwise Books.
+  if (forceRefresh || cloudBooks.empty()) {
+    index.close();
+    startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, false),
+                           [this](const ActivityResult& result) {
+                             swallowHeldReleases();
+                             if (!index.open(library::libraryIndexPath())) {
+                               LOG_ERR("LIB", "cannot reopen library index");
+                             }
+                             if (!result.isCancelled && WiFi.status() == WL_CONNECTED) {
+                               trustedtime::startSync();
+                               fetchCloudBooksNow();
+                             } else if (cloudBooks.empty()) {
+                               cloudStatusMessage = tr(STR_READWISE_CONNECT_WIFI_HINT);
+                             }
+                             requestUpdate(true);
+                           });
+  }
+}
+
+void LibraryListActivity::fetchCloudBooksNow() {
+  {
+    RenderLock lock(*this);
+    GUI.drawPopup(renderer, tr(STR_READWISE_LOADING_BOOKS));
+  }
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    RenderLock lock(*this);
+    fcm->releaseSdFontCaches();
+  }
+  index.close();
+  std::vector<readwise::CloudBook>().swap(cloudBooks);
+  std::vector<readwise::CloudBook> fetched;
+  std::string err;
+  bool ok = false;
+  {
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+    RenderLock lock(*this);
+    GfxRenderer::FrameBufferLoan loan(renderer);
+#endif
+    readwise::ReadwiseClient client;
+    ok = client.fetchCloudBooks(fetched, err);
+  }
+  if (!index.open(library::libraryIndexPath())) {
+    LOG_ERR("LIB", "cannot reopen library index");
+  }
+  if (ok) {
+    cloudBooks = std::move(fetched);
+    cloudRefreshedThisVisit = true;
+    cloudStatusMessage.clear();
+    rebuildCloudFilter();
+  } else {
+    readwise::loadCloudLibraryCache(cloudBooks);
+    readwise::sortCloudBooks(cloudBooks);
+    rebuildCloudFilter();
+    cloudStatusMessage = err.empty() ? tr(STR_READWISE_SYNC_FAILED) : err;
+  }
+  requestUpdate(true);
+}
+
+void LibraryListActivity::activateCloudBook(const int entry) {
+  const size_t count = query.empty() ? cloudBooks.size() : cloudFiltered.size();
+  if (entry < 0 || static_cast<size_t>(entry) >= count) return;
+  const size_t ci = query.empty() ? static_cast<size_t>(entry) : static_cast<size_t>(cloudFiltered[entry]);
+  if (ci >= cloudBooks.size()) return;
+
+  const auto& cb = cloudBooks[ci];
+  if (!cb.localPath.empty() && Storage.exists(cb.localPath.c_str())) {
+    openBookByPath(cb.localPath);
+    return;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    downloadCloudBookAt(ci);
+    return;
+  }
+
+  index.close();
+  startActivityForResult(std::make_unique<WifiSelectionActivity>(renderer, mappedInput, false),
+                         [this, ci](const ActivityResult& result) {
+                           swallowHeldReleases();
+                           if (!index.open(library::libraryIndexPath())) {
+                             LOG_ERR("LIB", "cannot reopen library index");
+                           }
+                           if (!result.isCancelled && WiFi.status() == WL_CONNECTED) {
+                             trustedtime::startSync();
+                             downloadCloudBookAt(ci);
+                           } else {
+                             requestUpdate(true);
+                           }
+                         });
+}
+
+void LibraryListActivity::downloadCloudBookAt(const size_t cloudIndex) {
+  if (cloudIndex >= cloudBooks.size()) return;
+
+  Rect popupRect{0, 0, 0, 0};
+  {
+    RenderLock lock(*this);
+    if (auto* fcm = renderer.getFontCacheManager()) {
+      fcm->releaseSdFontCaches();
+    }
+    popupRect = GUI.drawPopup(renderer, tr(STR_READWISE_DOWNLOADING));
+  }
+  int lastPct = -1;
+  bool cancelled = false;
+  std::string destPath;
+  std::string err;
+  bool ok = false;
+
+  index.close();
+  {
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+    RenderLock lock(*this);
+    GfxRenderer::FrameBufferLoan loan(renderer);
+#endif
+    readwise::ReadwiseClient client;
+    ok = client.downloadCloudBook(
+        cloudBooks[cloudIndex], destPath,
+        [this, &popupRect, &lastPct, &cancelled](const size_t downloaded, const size_t total) {
+          mappedInput.update(true);
+          if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+            cancelled = true;
+          }
+#if !(defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3)
+          if (total > 0) {
+            const int pct = static_cast<int>((downloaded * 100ULL) / total);
+            if (pct - lastPct >= 10 || pct == 100) {
+              lastPct = pct;
+              RenderLock lock(*this);
+              GUI.fillPopupProgress(renderer, popupRect, pct);
+            }
+          }
+#else
+          (void)popupRect;
+          (void)lastPct;
+          (void)downloaded;
+          (void)total;
+#endif
+        },
+        &cancelled, &err);
+  }
+
+  if (ok && !destPath.empty()) {
+    readwise::saveCloudLibraryCache(cloudBooks);
+    library::markLibraryIndexDirty();
+    if (WiFi.getMode() != WIFI_MODE_NULL) {
+      WiFi.disconnect(false);
+      WiFi.mode(WIFI_OFF);
+    }
+    const float remoteProg = std::clamp(cloudBooks[cloudIndex].readingProgress, 0.0f, 0.999f);
+    if (remoteProg > 0.005f) {
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+      RenderLock lock(*this);
+      GfxRenderer::FrameBufferLoan loan(renderer);
+#endif
+      EpubReaderUtils::applyRemoteProgressRatio(destPath, remoteProg, /*buildIfMissing=*/true);
+    }
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+    if (!BoardConfig::hasTouch()) {
+      // Reclaim fragmented Wi-Fi/TLS heap before opening the new EPUB on 380 KB C3.
+      APP_STATE.openEpubPath = destPath;
+      APP_STATE.saveToFile();
+      silentRestartToReader();
+      return;
+    }
+#endif
+    openBookByPath(destPath);
+    return;
+  }
+
+  if (!index.open(library::libraryIndexPath())) {
+    LOG_ERR("LIB", "cannot reopen library index");
+  }
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+  // Restore clean UI framebuffer after buildscratch reused it during TLS.
+  requestUpdateAndWait();
+#endif
+  {
+    RenderLock lock(*this);
+    GUI.drawPopup(renderer, err.empty() ? tr(STR_READWISE_DOWNLOAD_FAILED) : err.c_str());
+  }
+  delay(1400);
+  requestUpdate(true);
 }

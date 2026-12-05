@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "ClippingStore.h"
+#include "readwise/ReadwiseSessionQueue.h"
 
 bool isBookCacheDirectoryName(const char* name) {
   if (!name) {
@@ -62,5 +63,6 @@ bool removeBookFile(const std::string& path) {
   if (!Storage.remove(path.c_str())) return false;
   sleepImageChanged(path.c_str());
   clearBookCache(path);
+  readwise::removePendingHighlightBooks({path});
   return ClippingStore::deleteForFilePath(path, "epub");
 }

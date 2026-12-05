@@ -20,10 +20,30 @@ class ReaderActivity : public Activity {
   std::unique_ptr<EndOfBookOptions> endOfBookOptions;
   std::atomic<bool> endOfBookOptionsReady{false};
   ReaderSession readerSession;
+  // Readwise Books session tracker: tracks active reading time (including final
+  // page dwell and offline reads before NTP sync), idle/paused seconds, and
+  // silently checkpoints every 2 minutes to SD card so battery loss never drops
+  // reading time or progress.
+  struct ReadwiseSessionState {
+    uint32_t openedMs = 0;
+    uint32_t lastActiveMs = 0;
+    uint32_t lastCheckpointMs = 0;
+    uint32_t activeSeconds = 0;
+    uint16_t startProgressBp = 0;
+    uint16_t endProgressBp = 0;
+    bool active = false;
+  } rwSession;
+  std::atomic<bool> rwCheckpointDue{false};
+  bool rwSidecarLoaded = false;
+  int64_t rwCachedBookId = 0;
+  std::string rwCachedReaderDocId;
+  std::string rwCachedIsbn;
   std::atomic<bool> pageRendered{false};
   bool bookRemembered = false;
   void markPageRendered() { pageRendered.store(true, std::memory_order_release); }
   void rememberBookOnceRendered();
+  void ensureRwSidecarLoaded();
+  void flushRwCheckpointIfDue();
 
   explicit ReaderActivity(const char* name, GfxRenderer& renderer, MappedInputManager& mappedInput,
                           std::string bookPath, bool allowFastInitialRefresh);
@@ -34,6 +54,7 @@ class ReaderActivity : public Activity {
   virtual bool handleLoadFailure() { return false; }
   virtual std::string getBookTitle() const = 0;
   virtual std::string getBookAuthor() const { return ""; }
+  virtual std::string getBookIsbn() const { return ""; }
   virtual std::string getBookThumbBmpPath() const { return ""; }
   // Whole-book progress for the reader.exit plugin event, reusing the
   // per-reader ScreenshotInfo implementations.

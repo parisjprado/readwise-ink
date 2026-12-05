@@ -43,9 +43,13 @@ inline void buildSliderDialogScreen(UiAppHost::UiScreen& screen, freeink::ui::Gf
   const auto& metrics = UITheme::getInstance().getMetrics();
   const auto& theme = screen.theme();
 
-  // The readout is the dialog's hero: remap the title slot to the large sans
+  // The readout is the dialog's hero: remap the title slot to the large Libron face
   // so it reads at a glance.
-  uiTarget.setFont(fui::GfxRendererTarget::FONT_TITLE, NOTOSANS_18_FONT_ID);
+#ifndef OMIT_FONTS
+  uiTarget.setFont(fui::GfxRendererTarget::FONT_TITLE, LIBRON_18_FONT_ID);
+#else
+  uiTarget.setFont(fui::GfxRendererTarget::FONT_TITLE, LIBRON_14_FONT_ID);
+#endif
 
   const bool touch = mappedInput.hasTouch();
   // Touch boards get the finger-sized pill (same as the frontlight rows); on

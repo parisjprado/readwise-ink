@@ -1,4 +1,5 @@
 #include "SleepActivity.h"
+#include "SleepSyncOverlay.h"
 
 #include <BitmapHelpers.h>
 #include <BmpToBmpConverter.h>
@@ -26,20 +27,12 @@
 
 #include "CrossPointSettings.h"
 #include "CrossPointState.h"
-#include "activities/reader/ReaderUtils.h"
-#include "components/UITheme.h"
 #include "fontIds.h"
 #include "images/Logo120.h"
 #include "images/MoonIcon.h"
 
 namespace {
-// Metalio: B/W sleep images use the full 0xF7 waveform instead of HALF (two
-// 0xFC partials), matching the clean pass before absolute gray below.
-#if FREEINK_DEVICE_METALIO_EINK4
-constexpr auto kSleepClean = HalDisplay::FULL_REFRESH;
-#else
-constexpr auto kSleepClean = HalDisplay::HALF_REFRESH;
-#endif
+constexpr auto kSleepClean = kSleepCleanRefresh;
 
 // The absolute gray paint has no base pass. On Metalio the prior screen shows
 // through it after the panel sits unpowered, so clean with 0xF7 first.
@@ -398,7 +391,7 @@ AlphaScanResult scanForUsefulAlpha(HalFile& file, const OverlayBmpInfo& info, ui
 }
 
 AlphaOverlayResult tryRenderTransparentOverlayBmp(HalFile& file, GfxRenderer& renderer, const char* pathForLog,
-                                                  const Bitmap* grayCover) {
+                                                  const Bitmap* grayCover, SleepSyncCapture* const syncCapture) {
   OverlayBmpInfo info;
   if (!parseOverlayBmpHeader(file, info, false)) return AlphaOverlayResult::NotAlphaOverlay;
 
@@ -417,19 +410,35 @@ AlphaOverlayResult tryRenderTransparentOverlayBmp(HalFile& file, GfxRenderer& re
 
   if (!renderTransparentOverlayPass(file, info, placement, renderer, row.get(), TransparentOverlayPass::BW))
     return AlphaOverlayResult::Error;
-  const bool absolute = renderer.grayscaleCapabilities(sleepGrayscaleMode(renderer)).supported();
+  const auto grayMode = sleepGrayscaleMode(renderer);
+  const bool absolute = renderer.grayscaleCapabilities(grayMode).supported();
+  const bool preserveBackground = SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM ||
+                                  (SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT &&
+                                   !grayCover);
+  const bool capturedBw = !(!absolute && preserveBackground) && !absolute && syncCapture && syncCapture->initialStatus &&
+                          syncCapture->captureBw(renderer, renderer.getOrientation(), false, false, true);
   const BwFrameKeeper bwFrame(renderer, !absolute);
   if (!bwFrame.ready()) {
+    if (syncCapture && syncCapture->captured) syncCapture->isOverlayGray = false;
+    if (capturedBw && syncCapture && syncCapture->initialStatus) {
+      syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+      syncCapture->initialPillDrawn = true;
+    }
     renderer.displayBuffer(kSleepClean);
     return AlphaOverlayResult::Rendered;
   }
+  if (capturedBw && syncCapture && syncCapture->initialStatus) {
+    syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+    syncCapture->initialPillDrawn = true;
+  }
   if (absolute) {
     cleanBeforeAbsoluteGray(renderer);
-    if (!renderer.displayGrayscaleBase(sleepGrayscaleMode(renderer))) return AlphaOverlayResult::Error;
+    if (!renderer.displayGrayscaleBase(grayMode)) return AlphaOverlayResult::Error;
   } else {
     renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
   }
 
+  bool stampedAbsolutePill = false;
   // Absolute planes retain B/W background bits; each visible overlay pixel is rewritten in both passes.
   if (!beginOverlayGrayPlane(renderer, grayCover, GfxRenderer::GRAYSCALE_LSB, absolute) ||
       !renderTransparentOverlayPass(file, info, placement, renderer, row.get(), TransparentOverlayPass::GrayscaleLsb)) {
@@ -438,12 +447,34 @@ AlphaOverlayResult tryRenderTransparentOverlayBmp(HalFile& file, GfxRenderer& re
     // framebuffer that now contains an incomplete gray plane.
     return AlphaOverlayResult::Rendered;
   }
+  if (absolute) {
+    if (syncCapture && syncCapture->initialStatus &&
+        syncCapture->captureLsb(renderer, grayMode, renderer.getOrientation())) {
+      syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+      syncCapture->initialPillDrawn = true;
+      stampedAbsolutePill = true;
+    }
+  } else if (syncCapture && syncCapture->pillBounds.valid()) {
+    clearPillFromOverlayGrayPlane(renderer, syncCapture->pillBounds);
+  }
   renderer.copyGrayscaleLsbBuffers();
 
+  if (absolute && !grayCover && stampedAbsolutePill && syncCapture && syncCapture->hasPlane(0)) {
+    syncCapture->loadPlane(0, renderer);
+  }
   if (!beginOverlayGrayPlane(renderer, grayCover, GfxRenderer::GRAYSCALE_MSB, absolute) ||
       !renderTransparentOverlayPass(file, info, placement, renderer, row.get(), TransparentOverlayPass::GrayscaleMsb)) {
+    if (stampedAbsolutePill && syncCapture) syncCapture->cleanup();
     renderer.setRenderMode(GfxRenderer::BW);
     return AlphaOverlayResult::Rendered;
+  }
+  if (absolute) {
+    if (stampedAbsolutePill && syncCapture && syncCapture->initialStatus) {
+      syncCapture->captureMsb(renderer);
+      drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+    }
+  } else if (syncCapture && syncCapture->pillBounds.valid()) {
+    clearPillFromOverlayGrayPlane(renderer, syncCapture->pillBounds);
   }
   renderer.copyGrayscaleMsbBuffers();
 
@@ -692,34 +723,6 @@ bool selectRandomSleepFile(const char* firstDirPath, const char* secondDirPath, 
   return !selectedPath.empty();
 }
 
-bool drawSleepPopupPreservingFrame(GfxRenderer& renderer) {
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  const int frameThickness = metrics.popupFrameThickness;
-  const int popupY = static_cast<int>(renderer.getScreenHeight() * metrics.popupTopOffsetRatio);
-  const int popupHeight = renderer.getLineHeight(UI_12_FONT_ID) + metrics.popupMarginY * 2;
-  const int bandTop = std::max(0, popupY - frameThickness);
-  const int bandBottom = std::min(renderer.getScreenHeight(), popupY + popupHeight + frameThickness);
-  const int bandHeight = bandBottom - bandTop;
-  const size_t bandBytes = renderer.getRegionByteSize(0, bandTop, renderer.getScreenWidth(), bandHeight);
-
-  auto savedBand = makeUniqueNoThrow<uint8_t[]>(bandBytes);
-  if (!savedBand) {
-    LOG_ERR("SLP", "OOM: sleep popup background (%u bytes)", static_cast<unsigned>(bandBytes));
-    return false;
-  }
-  if (!renderer.copyRegionToBuffer(0, bandTop, renderer.getScreenWidth(), bandHeight, savedBand.get(), bandBytes)) {
-    LOG_ERR("SLP", "Failed to save sleep popup background");
-    return false;
-  }
-
-  GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
-  if (!renderer.copyBufferToRegion(0, bandTop, renderer.getScreenWidth(), bandHeight, savedBand.get(), bandBytes)) {
-    LOG_ERR("SLP", "Failed to restore sleep popup background");
-    return false;
-  }
-  return true;
-}
-
 void releaseSdFontCachesForDecode(const GfxRenderer& renderer) {
   if (auto* fcm = renderer.getFontCacheManager()) {
     LOG_DBG("SLP", "Free heap before SD font cache release: %d bytes", ESP.getFreeHeap());
@@ -760,27 +763,11 @@ void SleepActivity::onEnter() {
     // output-level inversion first so the retained content keeps its visible
     // polarity after the display driver returns to normal.
     if (frameWasInverted) renderer.invertScreen();
-    if (APP_STATE.lastSleepFromReader) {
-      ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
-    }
-    drawSleepPopupPreservingFrame(renderer);
-    if (APP_STATE.lastSleepFromReader) {
-      renderer.setOrientation(GfxRenderer::Orientation::Portrait);
-    }
     releaseSdFontCachesForDecode(renderer);
     if (sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
       return renderCoverSleepScreen();
     }
     return renderTransparentCustomSleepScreen();
-  }
-
-  // Show popup with reader orientation only when going to sleep from reader
-  if (APP_STATE.lastSleepFromReader) {
-    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
-    GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
-    renderer.setOrientation(GfxRenderer::Orientation::Portrait);
-  } else {
-    GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
   }
 
   switch (SETTINGS.sleepScreen) {
@@ -857,10 +844,7 @@ void SleepActivity::renderCustomSleepScreen() const {
 
   std::string selectedPath;
   selectRandomSleepFile("/.sleep", "/sleep", SleepRecentKind::Standard, selectedPath);
-  if (!selectedPath.empty()) {
-    delay(100);
-    if (renderCustomSleepBmp(selectedPath)) return;
-  }
+  if (!selectedPath.empty() && renderCustomSleepBmp(selectedPath)) return;
 
   renderDefaultSleepScreen();
 }
@@ -869,11 +853,6 @@ void SleepActivity::renderCustomSleepScreen() const {
 // the multi-flash GC waveform (0xF7) that FULL_REFRESH selects (#2471's blinking
 // complaint), except on Metalio.
 void SleepActivity::renderDefaultSleepScreen() const {
-  if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM &&
-      SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
-    renderBlankSleepScreen();
-  }
-
   const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
 
@@ -885,6 +864,12 @@ void SleepActivity::renderDefaultSleepScreen() const {
   // Make sleep screen dark unless light is selected in settings
   if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::LIGHT) {
     renderer.invertScreen();
+  }
+
+  if (syncCapture && syncCapture->initialStatus &&
+      syncCapture->captureBw(renderer, renderer.getOrientation(), false, false, false)) {
+    syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+    syncCapture->initialPillDrawn = true;
   }
 
   renderer.displayBuffer(kSleepClean);
@@ -902,30 +887,31 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
   LOG_DBG("SLP", "bitmap %d x %d, screen %d x %d", bitmap.getWidth(), bitmap.getHeight(), pageWidth, pageHeight);
   LOG_DBG("SLP", "drawing to %d x %d", x, y);
   if (!preserveBackground) {
-    // Keep the popup visible through cover generation, then clean to white to prevent ghosting.
-    if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
-      renderBlankSleepScreen();
-    }
     renderer.clearScreen();
   }
 
   const bool hasGreyscale = (bitmap.hasGreyscale() || (preserveBackground && overlayGrayCover)) &&
                             (preserveBackground || SETTINGS.sleepScreenCoverFilter ==
                                                        CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER);
+  const auto grayMode = sleepGrayscaleMode(renderer);
+  const bool absolute = hasGreyscale && renderer.grayscaleCapabilities(grayMode).supported();
+  const bool skipUnusedBwDraw = absolute && !preserveBackground && overlayCover != &bitmap;
 
-  if (!renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY, preserveBackground)) {
-    renderer.displayBuffer(kSleepClean);
-    return;
-  }
+  if (!skipUnusedBwDraw) {
+    if (!renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY, preserveBackground)) {
+      renderer.displayBuffer(kSleepClean);
+      return;
+    }
 
-  if (!preserveBackground &&
-      SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE) {
-    renderer.invertScreen();
+    if (!preserveBackground &&
+        SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE) {
+      renderer.invertScreen();
+    }
   }
 
   // Cover + Transparent: the B/W cover is the overlay's background; the overlay renderers redraw its gray planes.
   if (overlayCover == &bitmap) {
-    if (hasGreyscale && renderer.grayscaleCapabilities(sleepGrayscaleMode(renderer)).supported()) {
+    if (absolute) {
       overlayGrayCover = &bitmap;
     }
     renderTransparentCustomSleepScreen();
@@ -933,19 +919,28 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
     return;
   }
 
-  const bool absolute = hasGreyscale && renderer.grayscaleCapabilities(sleepGrayscaleMode(renderer)).supported();
+  const bool transparentBg =
+      preserveBackground || SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM ||
+      (SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT && !overlayCover);
+  const bool capturedBw = !(!absolute && transparentBg) && !absolute && syncCapture && syncCapture->initialStatus &&
+                          syncCapture->captureBw(renderer, renderer.getOrientation(), false, false, hasGreyscale);
   const BwFrameKeeper bwFrame(renderer, hasGreyscale && !absolute);
   if (!bwFrame.ready()) {
+    if (syncCapture && syncCapture->captured) syncCapture->isOverlayGray = false;
+    if (capturedBw && syncCapture && syncCapture->initialStatus) {
+      syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+      syncCapture->initialPillDrawn = true;
+    }
     renderer.displayBuffer(kSleepClean);
     return;
   }
+  if (capturedBw && syncCapture && syncCapture->initialStatus) {
+    syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+    syncCapture->initialPillDrawn = true;
+  }
   if (absolute) {
-    // Full-screen modes already cleaned to white above; Cover + Transparent
-    // skips that clean, so its plain-cover fallback cleans here.
-    if (preserveBackground || SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
-      cleanBeforeAbsoluteGray(renderer);
-    }
-    if (!renderer.displayGrayscaleBase(sleepGrayscaleMode(renderer))) return;
+    cleanBeforeAbsoluteGray(renderer);
+    if (!renderer.displayGrayscaleBase(grayMode)) return;
   } else if (hasGreyscale) {
     // OEM grayscale pipeline base. Must stay HALF: the gray nudge LUT is
     // calibrated against the pixel state the single-pass HALF waveform leaves
@@ -958,12 +953,17 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
 
   if (hasGreyscale) {
     bool ready = true;
+    bool stampedAbsolutePill = false;
     for (const auto plane : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
       if (bitmap.rewindToData() != BmpReaderError::Ok) {
         ready = false;
         break;
       }
       if (preserveBackground) {
+        if (plane == GfxRenderer::GRAYSCALE_MSB && absolute && !overlayGrayCover && stampedAbsolutePill &&
+            syncCapture && syncCapture->hasPlane(0)) {
+          syncCapture->loadPlane(0, renderer);
+        }
         if (!beginOverlayGrayPlane(renderer, overlayGrayCover, plane, absolute)) {
           ready = false;
           break;
@@ -976,21 +976,38 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
         ready = false;
         break;
       }
+      if (absolute) {
+        if (plane == GfxRenderer::GRAYSCALE_LSB) {
+          if (syncCapture && syncCapture->initialStatus &&
+              syncCapture->captureLsb(renderer, grayMode, renderer.getOrientation())) {
+            syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+            syncCapture->initialPillDrawn = true;
+            stampedAbsolutePill = true;
+          }
+        } else if (stampedAbsolutePill && syncCapture && syncCapture->initialStatus) {
+          syncCapture->captureMsb(renderer);
+          drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+        }
+      } else if (syncCapture && syncCapture->pillBounds.valid()) {
+        clearPillFromOverlayGrayPlane(renderer, syncCapture->pillBounds);
+      }
       if (plane == GfxRenderer::GRAYSCALE_LSB)
         renderer.copyGrayscaleLsbBuffers();
       else
         renderer.copyGrayscaleMsbBuffers();
     }
-    if (ready)
+    if (ready) {
       renderer.displayGrayBuffer();
-    else
+    } else {
+      if (stampedAbsolutePill && syncCapture) syncCapture->cleanup();
       LOG_ERR("SLP", "Incomplete grayscale image; keeping the current display");
+    }
     renderer.setRenderMode(GfxRenderer::BW);
   }
 }
 
 bool SleepActivity::renderSleepOverlayFile(HalFile& file, const char* pathForLog) const {
-  const auto alphaResult = tryRenderTransparentOverlayBmp(file, renderer, pathForLog, overlayGrayCover);
+  const auto alphaResult = tryRenderTransparentOverlayBmp(file, renderer, pathForLog, overlayGrayCover, syncCapture);
   if (alphaResult == AlphaOverlayResult::Rendered) return true;
   if (alphaResult == AlphaOverlayResult::Error) return false;
 
@@ -1028,32 +1045,71 @@ bool SleepActivity::renderTransparentOverlayPng(const std::string& path) const {
   LOG_DBG("SLP", "Rendering transparent PNG overlay: %s (%dx%d)", path.c_str(), dimensions.width, dimensions.height);
 
   if (!converter.decodeToFramebuffer(path, renderer, config)) return false;
-  const bool absolute = renderer.grayscaleCapabilities(sleepGrayscaleMode(renderer)).supported();
+  const auto grayMode = sleepGrayscaleMode(renderer);
+  const bool absolute = renderer.grayscaleCapabilities(grayMode).supported();
+  const bool preserveBackground = SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM ||
+                                  (SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT &&
+                                   !overlayCover);
+  const bool allowOverlayCapture = !(!absolute && preserveBackground);
+  const bool capturedBw = allowOverlayCapture && !absolute && syncCapture && syncCapture->initialStatus &&
+                          syncCapture->captureBw(renderer, renderer.getOrientation(), false, false, true);
   const BwFrameKeeper bwFrame(renderer, !absolute);
   if (!bwFrame.ready()) {
+    if (syncCapture && syncCapture->captured) syncCapture->isOverlayGray = false;
+    if (capturedBw && syncCapture && syncCapture->initialStatus) {
+      syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+      syncCapture->initialPillDrawn = true;
+    }
     renderer.displayBuffer(kSleepClean);
     return true;
+  }
+  if (capturedBw && syncCapture && syncCapture->initialStatus) {
+    syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+    syncCapture->initialPillDrawn = true;
   }
   if (absolute) {
     // The cover replaces the previous screen, so clean it like the BMP paths do.
     if (overlayCover) cleanBeforeAbsoluteGray(renderer);
-    if (!renderer.displayGrayscaleBase(sleepGrayscaleMode(renderer))) return false;
+    if (!renderer.displayGrayscaleBase(grayMode)) return false;
   } else {
     renderer.displayGrayscaleBase(HalDisplay::HALF_REFRESH);
   }
 
+  bool stampedAbsolutePill = false;
   // Absolute planes retain B/W background bits; each visible overlay pixel is rewritten in both passes.
   if (!beginOverlayGrayPlane(renderer, overlayGrayCover, GfxRenderer::GRAYSCALE_LSB, absolute) ||
       !converter.decodeToFramebuffer(path, renderer, config)) {
     renderer.setRenderMode(GfxRenderer::BW);
     return true;
   }
+  if (absolute) {
+    if (syncCapture && syncCapture->initialStatus &&
+        syncCapture->captureLsb(renderer, grayMode, renderer.getOrientation())) {
+      syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+      syncCapture->initialPillDrawn = true;
+      stampedAbsolutePill = true;
+    }
+  } else if (syncCapture && syncCapture->pillBounds.valid()) {
+    clearPillFromOverlayGrayPlane(renderer, syncCapture->pillBounds);
+  }
   renderer.copyGrayscaleLsbBuffers();
 
+  if (absolute && !overlayGrayCover && stampedAbsolutePill && syncCapture && syncCapture->hasPlane(0)) {
+    syncCapture->loadPlane(0, renderer);
+  }
   if (!beginOverlayGrayPlane(renderer, overlayGrayCover, GfxRenderer::GRAYSCALE_MSB, absolute) ||
       !converter.decodeToFramebuffer(path, renderer, config)) {
+    if (stampedAbsolutePill && syncCapture) syncCapture->cleanup();
     renderer.setRenderMode(GfxRenderer::BW);
     return true;
+  }
+  if (absolute) {
+    if (stampedAbsolutePill && syncCapture && syncCapture->initialStatus) {
+      syncCapture->captureMsb(renderer);
+      drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+    }
+  } else if (syncCapture && syncCapture->pillBounds.valid()) {
+    clearPillFromOverlayGrayPlane(renderer, syncCapture->pillBounds);
   }
   renderer.copyGrayscaleMsbBuffers();
 
@@ -1174,6 +1230,11 @@ void SleepActivity::renderLastScreenSleepScreen() const {
       radius > 0 ? static_cast<int>(std::ceil(radius - std::sqrt(static_cast<float>(radius * radius - d * d)))) : 0;
   renderer.drawImage(MoonIcon, std::max(left, intrusion), renderer.getScreenHeight() - bottom - MOONICON_HEIGHT,
                      MOONICON_WIDTH, MOONICON_HEIGHT);
+  if (syncCapture && syncCapture->initialStatus &&
+      syncCapture->captureBw(renderer, renderer.getOrientation(), true, gpio.deviceIsX3(), false)) {
+    syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+    syncCapture->initialPillDrawn = true;
+  }
   // Only the moon differs from the displayed frame, so a differential FAST
   // update adds it without the flashing clean pass (which sweeps the panel
   // through the inverse — a full white flash on a night-mode page).
@@ -1186,5 +1247,10 @@ void SleepActivity::renderLastScreenSleepScreen() const {
 
 void SleepActivity::renderBlankSleepScreen() const {
   renderer.clearScreen();
+  if (syncCapture && syncCapture->initialStatus &&
+      syncCapture->captureBw(renderer, renderer.getOrientation(), false, false, false)) {
+    syncCapture->pillBounds = drawTopCenterSleepStatusPill(renderer, syncCapture->initialStatus);
+    syncCapture->initialPillDrawn = true;
+  }
   renderer.displayBuffer(kSleepClean);
 }

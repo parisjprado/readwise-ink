@@ -4,89 +4,148 @@ set -e
 
 cd "$(dirname "$0")"
 
-READER_FONT_STYLES=("Regular" "Italic" "Bold" "BoldItalic")
-NOTOSANS_FONT_SIZES=(12 14 16 18)
+PYTHON_BIN="${PYTHON:-python3}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
-for size in ${NOTOSANS_FONT_SIZES[@]}; do
-  for style in ${READER_FONT_STYLES[@]}; do
-    font_name="notosans_${size}_$(echo $style | tr '[:upper:]' '[:lower:]')"
-    font_path="../builtinFonts/source/NotoSans/NotoSans-${style}.ttf"
-    output_path="../builtinFonts/${font_name}.h"
-    python fontconvert.py $font_name $size $font_path --2bit --compress --pnum --zopfli --force-autohint > $output_path
-    echo "Generated $output_path"
+READER_FONT_STYLES=("Regular" "Italic" "Bold" "BoldItalic")
+READER_FONT_SIZES=(12 14 16 18)
+
+running_jobs=0
+run_throttled() {
+  "$@" &
+  running_jobs=$((running_jobs + 1))
+  if [ "$running_jobs" -ge "$JOBS" ]; then
+    wait -n
+    running_jobs=$((running_jobs - 1))
+  fi
+}
+
+gen_font() {
+  local out="$1"
+  shift
+  "$PYTHON_BIN" "$@" > "$out"
+  echo "Generated $out"
+}
+
+reader_font_path() {
+  local family="$1"
+  local style="$2"
+  case "$family" in
+    libron)     echo "../builtinFonts/source/Libron/Libron-${style}.ttf" ;;
+    newsreader) echo "../builtinFonts/source/Newsreader/Newsreader-${style}.ttf" ;;
+    atkinson)   echo "../builtinFonts/source/AtkinsonHyperlegibleNext/AtkinsonHyperlegibleNext-${style}.ttf" ;;
+    inter)      echo "../builtinFonts/source/Inter/Inter-${style}.ttf" ;;
+    *)          echo "Unknown family: $family" >&2; exit 1 ;;
+  esac
+}
+
+for family in libron newsreader atkinson inter; do
+  for size in "${READER_FONT_SIZES[@]}"; do
+    for style in "${READER_FONT_STYLES[@]}"; do
+      style_lower=$(echo "$style" | tr '[:upper:]' '[:lower:]')
+      font_name="${family}_${size}_${style_lower}"
+      font_path=$(reader_font_path "$family" "$style")
+      output_path="../builtinFonts/${font_name}.h"
+      run_throttled gen_font "$output_path" fontconvert.py "$font_name" "$size" "$font_path" \
+        --2bit --compress --pnum --zopfli --force-autohint --latin-only --min-kern 12 --kern-quant 8
+    done
   done
 done
-
-UI_FONT_SIZES=(10 12)
-UI_FONT_STYLES=("Regular" "Bold")
 
 # Arabic glyphs for UI text (menus, file browser titles). The built-in fonts
 # must cover the *output* of MiniBidi's do_shape() — contextual presentation
 # forms — not base letters, or shaped UI text silently drops glyphs.
-# Curated for firmware-size budget: core Arabic (Presentation Forms-B,
-# incl. the Lam-Alef ligature forms) plus the Farsi/Urdu extra letters'
-# Presentation Forms-A blocks, the few characters shaping leaves at their
-# base codepoint, Arabic punctuation, and both digit sets. No harakat and
-# no Sindhi/Pashto/Kurdish forms — book text gets those from SD-card fonts.
 ARABIC_INTERVALS=(
-  --additional-intervals 0x060C,0x060C  # Arabic comma
-  --additional-intervals 0x061B,0x061B  # Arabic semicolon
-  --additional-intervals 0x061F,0x061F  # Arabic question mark
-  --additional-intervals 0x0621,0x0621  # hamza (non-joining, never shaped)
-  --additional-intervals 0x0640,0x0640  # tatweel
-  --additional-intervals 0x0654,0x0654  # Persian/Urdu ezafe hamza, Arabic hamza carriers
-  --additional-intervals 0x0660,0x0669  # Arabic-Indic digits
-  --additional-intervals 0x06BA,0x06BA  # noon ghunna base (initial/medial keep base cp)
-  --additional-intervals 0x06D4,0x06D4  # Urdu full stop
-  --additional-intervals 0x06D5,0x06D5  # ae (isolated; Kurdish/Uyghur/Ottoman) — has no presentation form
-  --additional-intervals 0x06F0,0x06F9  # extended Arabic-Indic digits (Farsi/Urdu)
-  --additional-intervals 0xFB56,0xFB59  # peh (Farsi)
-  --additional-intervals 0xFB66,0xFB69  # tteh (Urdu)
-  --additional-intervals 0xFB7A,0xFB7D  # tcheh (Farsi)
-  --additional-intervals 0xFB88,0xFB95  # ddal, jeh, rreh (Urdu), keheh, gaf (Farsi/Urdu)
-  --additional-intervals 0xFB9E,0xFB9F  # noon ghunna isolated/final (Urdu)
-  --additional-intervals 0xFBA6,0xFBB1  # heh goal, heh doachashmee, yeh barree(+hamza) (Urdu)
-  --additional-intervals 0xFBFC,0xFBFF  # farsi yeh (Farsi/Urdu)
-  --additional-intervals 0xFE80,0xFEFC  # Presentation Forms-B: core Arabic + Lam-Alef
+  --additional-intervals 0x060C,0x060C
+  --additional-intervals 0x061B,0x061B
+  --additional-intervals 0x061F,0x061F
+  --additional-intervals 0x0621,0x0621
+  --additional-intervals 0x0640,0x0640
+  --additional-intervals 0x0654,0x0654
+  --additional-intervals 0x0660,0x0669
+  --additional-intervals 0x06BA,0x06BA
+  --additional-intervals 0x06D4,0x06D4
+  --additional-intervals 0x06D5,0x06D5
+  --additional-intervals 0x06F0,0x06F9
+  --additional-intervals 0xFB56,0xFB59
+  --additional-intervals 0xFB66,0xFB69
+  --additional-intervals 0xFB7A,0xFB7D
+  --additional-intervals 0xFB88,0xFB95
+  --additional-intervals 0xFB9E,0xFB9F
+  --additional-intervals 0xFBA6,0xFBB1
+  --additional-intervals 0xFBFC,0xFBFF
+  --additional-intervals 0xFE80,0xFEFC
 )
 
-for size in ${UI_FONT_SIZES[@]}; do
-  for style in ${UI_FONT_STYLES[@]}; do
-    font_name="ubuntu_${size}_$(echo $style | tr '[:upper:]' '[:lower:]')"
-    # UI text is heavy (SemiBold = 650, ExtraBold = 800, cut from the variable
-    # fonts) so its strokes stay solid at the 1-bit cutoff in fontconvert.py.
-    # The Noto fallbacks use the same weights so Hebrew, Arabic and other
-    # scripts match the Latin text.
-    ui_style=$([ "$style" = "Bold" ] && echo ExtraBold || echo SemiBold)
-    font_path="../builtinFonts/source/Ubuntu/UbuntuSans-${ui_style}.ttf"
-    latin_fallback_path="../builtinFonts/source/NotoSans/NotoSans-${ui_style}.ttf"
-    hebrew_path="../builtinFonts/source/NotoSansHebrew/NotoSansHebrew-${ui_style}.ttf"
-    arabic_path="../builtinFonts/source/NotoSansArabic/NotoSansArabic-${ui_style}.ttf"
-    # Ubuntu lacks the Latin Extended Additional block (U+1EA0-U+1EF9) used for
-    # Vietnamese tone marks. Append a Vietnamese-only Ubuntu cut so those glyphs
-    # are filled from it while every glyph Ubuntu already has stays unchanged
-    # (fontstack is ordered by descending priority).
+# Default UI family: Libron (1-bit with multilingual Noto/Ubuntu fallbacks)
+UI_FONT_SIZES=(10 12)
+UI_FONT_STYLES=("Regular" "Bold")
+
+for size in "${UI_FONT_SIZES[@]}"; do
+  for style in "${UI_FONT_STYLES[@]}"; do
+    style_lower=$(echo "$style" | tr '[:upper:]' '[:lower:]')
+    font_name="libron_ui_${size}_${style_lower}"
+    noto_style=$([ "$style" = "Bold" ] && echo ExtraBold || echo SemiBold)
+    font_path="../builtinFonts/source/Libron/Libron-${style}.ttf"
+    latin_fallback_path="../builtinFonts/source/NotoSans/NotoSans-${noto_style}.ttf"
+    hebrew_path="../builtinFonts/source/NotoSansHebrew/NotoSansHebrew-${noto_style}.ttf"
+    arabic_path="../builtinFonts/source/NotoSansArabic/NotoSansArabic-${noto_style}.ttf"
     viet_path="../builtinFonts/source/Ubuntu/Ubuntu-Vietnamese-${style}.ttf"
     output_path="../builtinFonts/${font_name}.h"
-    python fontconvert.py $font_name $size $font_path $latin_fallback_path $hebrew_path $arabic_path $viet_path \
-      --additional-intervals 0x05D0,0x05EA "${ARABIC_INTERVALS[@]}" --force-autohint > $output_path
-    echo "Generated $output_path"
+    run_throttled gen_font "$output_path" fontconvert.py "$font_name" "$size" \
+      "$font_path" "$latin_fallback_path" "$hebrew_path" "$arabic_path" "$viet_path" \
+      --additional-intervals 0x05D0,0x05EA "${ARABIC_INTERVALS[@]}" --min-kern 16 --kern-quant 8 --force-autohint
   done
 done
 
-# The small UI face is Ubuntu Sans SemiBold too, so UI text stays in one family.
-# At this size the stem of "1" sits across a pixel boundary and comes out 3 px
-# wide next to the 2 px strokes of the other digits; a quarter-pixel nudge
-# lands it on two pixels.
-python fontconvert.py ubuntu_8_regular 8 \
-  ../builtinFonts/source/Ubuntu/UbuntuSans-SemiBold.ttf \
+run_throttled gen_font "../builtinFonts/libron_ui_8_regular.h" fontconvert.py libron_ui_8_regular 8 \
+  ../builtinFonts/source/Libron/Libron-Regular.ttf \
   ../builtinFonts/source/NotoSans/NotoSans-SemiBold.ttf \
   ../builtinFonts/source/NotoSansHebrew/NotoSansHebrew-SemiBold.ttf \
   ../builtinFonts/source/NotoSansArabic/NotoSansArabic-SemiBold.ttf \
   ../builtinFonts/source/Ubuntu/Ubuntu-Vietnamese-Regular.ttf \
   --additional-intervals 0x05D0,0x05EA "${ARABIC_INTERVALS[@]}" \
-  --glyph-x-nudge 0x31,16 --force-autohint > ../builtinFonts/ubuntu_8_regular.h
+  --glyph-x-nudge 0x31,16 --min-kern 16 --kern-quant 8 --force-autohint
+
+# Selectable secondary built-in UI families (compact Latin-only 1-bit)
+ui_font_path() {
+  local family="$1"
+  local style="$2"
+  case "$family" in
+    newsreader_ui)
+      local w=$([ "$style" = "Bold" ] && echo UiExtraBold || echo UiSemiBold)
+      echo "../builtinFonts/source/Newsreader/Newsreader-${w}.ttf" ;;
+    atkinson_ui)
+      local w=$([ "$style" = "Bold" ] && echo ExtraBold || echo SemiBold)
+      echo "../builtinFonts/source/AtkinsonHyperlegibleNext/AtkinsonHyperlegibleNext-${w}.ttf" ;;
+    inter_ui)
+      local w=$([ "$style" = "Bold" ] && echo UiExtraBold || echo UiSemiBold)
+      echo "../builtinFonts/source/Inter/Inter-${w}.ttf" ;;
+    *)
+      echo "Unknown UI family: $family" >&2; exit 1 ;;
+  esac
+}
+
+for family in newsreader_ui atkinson_ui inter_ui; do
+  for size in "${UI_FONT_SIZES[@]}"; do
+    for style in "${UI_FONT_STYLES[@]}"; do
+      style_lower=$(echo "$style" | tr '[:upper:]' '[:lower:]')
+      font_name="${family}_${size}_${style_lower}"
+      font_path=$(ui_font_path "$family" "$style")
+      output_path="../builtinFonts/${font_name}.h"
+      run_throttled gen_font "$output_path" fontconvert.py "$font_name" "$size" "$font_path" \
+        --latin-only --min-kern 16 --kern-quant 8 --force-autohint
+    done
+  done
+  font_name="${family}_8_regular"
+  font_path=$(ui_font_path "$family" Regular)
+  output_path="../builtinFonts/${font_name}.h"
+  run_throttled gen_font "$output_path" fontconvert.py "$font_name" 8 "$font_path" \
+    --latin-only --glyph-x-nudge 0x31,16 --min-kern 16 --kern-quant 8 --force-autohint
+done
+
+wait
 
 echo ""
 echo "Running compression verification..."
-python verify_compression.py ../builtinFonts/
+"$PYTHON_BIN" verify_compression.py ../builtinFonts/

@@ -226,6 +226,9 @@ class EpubReaderActivity final : public ReaderActivity {
   void openClippings();
   void applyProgressChange(const ProgressChangeResult& progress);
   bool launchKOReaderSync();
+  bool handleCustomButtons();
+  bool executeCustomButtonAction(uint8_t action);
+  std::string getBookIsbn() const override;
   unsigned long confirmLongPressThreshold() const;
   void toggleAutoPageTurn(uint8_t selectedPageTurnOption);
   void loadCachedBookmarks();

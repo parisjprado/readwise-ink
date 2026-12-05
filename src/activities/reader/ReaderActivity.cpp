@@ -20,6 +20,8 @@
 #include "SdCardFontSystem.h"
 #include "XtcReaderActivity.h"
 #include "activities/RenderLock.h"
+#include "readwise/ReadwiseCredentialStore.h"
+#include "readwise/ReadwiseSessionQueue.h"
 #include "sync/ReadingSessionLog.h"
 #include "util/PluginEvents.h"
 
@@ -135,9 +137,114 @@ void ReaderActivity::onExit() {
   endOfBookOptionsReady.store(false, std::memory_order_release);
 }
 
+void ReaderActivity::ensureRwSidecarLoaded() {
+  if (rwSidecarLoaded) return;
+  rwSidecarLoaded = true;
+  readwise::BookSidecar sidecar;
+  if (readwise::loadBookSidecar(bookPath, sidecar)) {
+    rwCachedBookId = sidecar.bookId;
+    rwCachedReaderDocId = std::move(sidecar.readerDocId);
+    rwCachedIsbn = std::move(sidecar.isbn);
+  }
+}
+
+void ReaderActivity::flushRwCheckpointIfDue() {
+  if (!rwCheckpointDue.exchange(false, std::memory_order_acq_rel)) return;
+
+  ReadwiseSessionState snap;
+  {
+    RenderLock lock(RenderLock::Mode::Try);
+    if (!lock.ownsLock()) {
+      rwCheckpointDue.store(true, std::memory_order_release);
+      return;
+    }
+    snap = rwSession;
+  }
+  if (!snap.active || snap.activeSeconds < 10) return;
+
+  ensureRwSidecarLoaded();
+  const uint32_t nowMs = millis();
+  const int64_t nowEpoch = trustedtime::trustedNow();
+  const uint32_t wallSpanSec = (nowMs - snap.openedMs) / 1000;
+  const uint32_t pausedSec = wallSpanSec > snap.activeSeconds ? (wallSpanSec - snap.activeSeconds) : 0;
+
+  readwise::QueuedSession cp;
+  cp.bookPath = bookPath;
+  cp.bookId = rwCachedBookId;
+  cp.readerDocId = rwCachedReaderDocId;
+  cp.title = getBookTitle();
+  cp.author = getBookAuthor();
+  cp.isbn = rwCachedIsbn;
+  cp.activeSeconds = snap.activeSeconds;
+  cp.pausedSeconds = pausedSec;
+  cp.startProgressBp = snap.startProgressBp;
+  cp.endProgressBp = snap.endProgressBp;
+  cp.timezone = readwise::currentIanaTimezone();
+  cp.publishToFeed = READWISE_STORE.getPublishToFeed();
+  if (nowEpoch > 1700000000) {
+    const uint32_t span = std::max<uint32_t>(wallSpanSec, cp.activeSeconds);
+    cp.endedAt = nowEpoch;
+    cp.startedAt = nowEpoch - static_cast<int64_t>(span);
+  }
+  readwise::saveActiveSessionCheckpoint(cp);
+}
+
 void ReaderActivity::prepareForSleep() { flushReaderSession(); }
 
 void ReaderActivity::flushReaderSession() {
+  rwCheckpointDue.store(false, std::memory_order_release);
+  // Finalize Readwise Books session (counts final page dwell up to 5 min and
+  // works both with live RTC/NTP and offline before NTP sync).
+  if (rwSession.active) {
+    const uint32_t nowMs = millis();
+    const int64_t nowEpoch = trustedtime::trustedNow();
+    const uint16_t curBp = static_cast<uint16_t>(std::clamp(getProgressBasisPoints(), 0, 10000));
+    if (curBp > rwSession.endProgressBp) rwSession.endProgressBp = curBp;
+
+    const uint32_t finalDwellSec = (nowMs - rwSession.lastActiveMs) / 1000;
+    if (finalDwellSec >= 2) {
+      // Cap un-turned final page dwell at 5 minutes so leaving the reader open
+      // on a table doesn't inflate reading time.
+      rwSession.activeSeconds += std::min<uint32_t>(finalDwellSec, 300);
+    }
+
+    const uint32_t wallSpanSec = (nowMs - rwSession.openedMs) / 1000;
+    const uint32_t pausedSec = wallSpanSec > rwSession.activeSeconds ? (wallSpanSec - rwSession.activeSeconds) : 0;
+
+    if (rwSession.activeSeconds >= 5 || rwSession.endProgressBp != rwSession.startProgressBp) {
+      ensureRwSidecarLoaded();
+
+      readwise::QueuedSession qs;
+      qs.bookPath = bookPath;
+      qs.bookId = rwCachedBookId;
+      qs.readerDocId = rwCachedReaderDocId;
+      qs.title = getBookTitle();
+      qs.author = getBookAuthor();
+      qs.isbn = rwCachedIsbn;
+      qs.activeSeconds = std::max<uint32_t>(rwSession.activeSeconds, 5);
+      qs.pausedSeconds = pausedSec;
+      qs.startProgressBp = rwSession.startProgressBp;
+      qs.endProgressBp = rwSession.endProgressBp;
+      qs.timezone = readwise::currentIanaTimezone();
+      qs.publishToFeed = READWISE_STORE.getPublishToFeed();
+
+      // Anchor startedAt from endedAt using monotonic wallSpanSec so an SNTP
+      // clock jump mid-session on RTC-less boards (X3/X4) never inflates duration.
+      if (nowEpoch > 1700000000) {
+        const uint32_t span = std::max<uint32_t>(wallSpanSec, qs.activeSeconds);
+        qs.endedAt = nowEpoch;
+        qs.startedAt = nowEpoch - static_cast<int64_t>(span);
+      } else {
+        // Offline before NTP sync: ReadwiseSyncEngine will anchor to trustedNow() once Wi-Fi connects.
+        qs.startedAt = 0;
+        qs.endedAt = 0;
+      }
+      readwise::enqueueSession(qs);
+    }
+    readwise::clearActiveSessionCheckpoint();
+    rwSession = {};
+  }
+
   if (!readerSession.isEmitWorthy()) {
     readerSession.reset();
     return;
@@ -237,6 +344,7 @@ bool ReaderActivity::handleEndOfBookPageTurn(const bool prevTriggered, const boo
 
 void ReaderActivity::loop() {
   rememberBookOnceRendered();
+  flushRwCheckpointIfDue();
   clearEndOfBookOptionsIfNeeded();
   if (handleEndOfBookMenu()) return;
   if (handleFormatInput()) return;
@@ -261,6 +369,35 @@ void ReaderActivity::loop() {
 }
 
 void ReaderActivity::render(RenderLock&&) {
+  // Pure in-memory session update (zero SD/EPUB I/O or heap allocation on the
+  // 8 KB C3 render stack). SD checkpoint writes happen asynchronously on loop().
+  const auto updateRwSession = [this](const uint32_t nowMs, const int64_t /*nowEpoch*/, const int bpRaw) {
+    const uint16_t bp = static_cast<uint16_t>(std::clamp(bpRaw, 0, 10000));
+    if (!rwSession.active) {
+      rwSession.active = true;
+      rwSession.openedMs = nowMs;
+      rwSession.lastActiveMs = nowMs;
+      rwSession.lastCheckpointMs = nowMs;
+      rwSession.activeSeconds = 0;
+      rwSession.startProgressBp = bp;
+      rwSession.endProgressBp = bp;
+      return;
+    }
+    const uint32_t dwellSec = (nowMs - rwSession.lastActiveMs) / 1000;
+    if (dwellSec >= 2) {
+      // Cap single-page dwell at 15 min so walking away counts as paused time.
+      rwSession.activeSeconds += std::min<uint32_t>(dwellSec, 900);
+    }
+    rwSession.lastActiveMs = nowMs;
+    if (bp > rwSession.endProgressBp) rwSession.endProgressBp = bp;
+
+    constexpr uint32_t CHECKPOINT_INTERVAL_MS = 120000;
+    if (nowMs - rwSession.lastCheckpointMs >= CHECKPOINT_INTERVAL_MS && rwSession.activeSeconds >= 10) {
+      rwSession.lastCheckpointMs = nowMs;
+      rwCheckpointDue.store(true, std::memory_order_release);
+    }
+  };
+
   if (isAtEndOfBook()) {
     if (!endOfBookOptions) {
       endOfBookOptions = makeUniqueNoThrow<EndOfBookOptions>(renderer);
@@ -277,12 +414,20 @@ void ReaderActivity::render(RenderLock&&) {
     renderer.displayBuffer();
     onEndOfBookRendered();
     markPageRendered();
-    readerSession.onRenderComplete(millis(), trustedtime::trustedNow(), getProgressBasisPoints());
+    const uint32_t nowMs = millis();
+    const int64_t nowEpoch = trustedtime::trustedNow();
+    const int bp = getProgressBasisPoints();
+    readerSession.onRenderComplete(nowMs, nowEpoch, bp);
+    updateRwSession(nowMs, nowEpoch, bp);
     return;
   }
 
   renderBook();
-  readerSession.onRenderComplete(millis(), trustedtime::trustedNow(), getProgressBasisPoints());
+  const uint32_t nowMs = millis();
+  const int64_t nowEpoch = trustedtime::trustedNow();
+  const int bp = getProgressBasisPoints();
+  readerSession.onRenderComplete(nowMs, nowEpoch, bp);
+  updateRwSession(nowMs, nowEpoch, bp);
 }
 
 bool ReaderActivity::handleForcedRefresh() {

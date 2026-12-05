@@ -10,6 +10,7 @@
 #include "RecentBooksStore.h"
 #include "activities/UiTabListActivity.h"
 #include "components/OptionPopup.h"
+#include "readwise/ReadwiseSessionQueue.h"
 
 // One Library screen: every indexed book on the card shown by recency, title,
 // or author. The Recent shelf orders by file modification time (when a book
@@ -43,7 +44,9 @@ class LibraryListActivity final : public UiTabListActivity {
   void activateIndex(int index) override;
   void onRowLongPress(int index) override;
 #if FREEINK_CAP_TOUCH
-  bool canSwipeDelete(int index) const override { return !groupsCollapsed && index >= 0 && index < listCount(); }
+  bool canSwipeDelete(int index) const override {
+    return !isCloudTab() && !groupsCollapsed && index >= 0 && index < listCount();
+  }
   void swipeDelete(int index) override;
 #endif
   int tabCount() const override;
@@ -196,4 +199,20 @@ class LibraryListActivity final : public UiTabListActivity {
   // Row options modal (Recent long-press menu); owned here so it outlives the
   // touch event that opened it.
   OptionPopup optionPopup;
+
+  // --- Readwise Books cloud subsection --------------------------------------
+  bool isCloudTab() const { return activeTabIndex == 1; }
+  void ensureCloudBooksLoaded(bool forceRefresh);
+  void fetchCloudBooksNow();
+  void rebuildCloudFilter();
+  void activateCloudBook(int entry);
+  void downloadCloudBookAt(size_t cloudIndex);
+
+  uint8_t localSortMode = 0;  // 0 = Recent, 1 = Title, 2 = Author
+  std::vector<readwise::CloudBook> cloudBooks;
+  std::vector<uint16_t> cloudFiltered;
+  std::vector<std::string> winValues;
+  bool cloudLoadedFromCache = false;
+  bool cloudRefreshedThisVisit = false;
+  std::string cloudStatusMessage;
 };

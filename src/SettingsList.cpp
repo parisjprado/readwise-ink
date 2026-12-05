@@ -3,6 +3,8 @@
 #include <array>
 #include <utility>
 
+#include "readwise/ReadwiseCredentialStore.h"
+
 void forEachBaseSetting(SettingVisitor visit, void* context) {
   // Load and save walk this list, so every condition here must be fixed before
   // settings load. Runtime probes belong in isHiddenOnDevice().
@@ -70,8 +72,10 @@ void forEachBaseSetting(SettingVisitor visit, void* context) {
   // --- Reader ---
   // Built-in font-family entry. Replaced per-call with a registry-aware
   // version when SD fonts are installed.
-  emit(SettingInfo::Enum(StrId::STR_FONT_FAMILY, &CrossPointSettings::fontFamily, {StrId::STR_NOTO_SANS}, "fontFamily",
-                         StrId::STR_CAT_READER)
+  emit(SettingInfo::Enum(
+           StrId::STR_FONT_FAMILY, &CrossPointSettings::fontFamily,
+           {StrId::STR_FONT_LIBRON, StrId::STR_FONT_NEWSREADER, StrId::STR_FONT_ATKINSON, StrId::STR_FONT_INTER},
+           "fontFamily", StrId::STR_CAT_READER)
            .withTextSettings());
   // Placeholder: the selectable sizes depend on the active font family, so
   // UI callers replace this entry with buildFontSizeSetting(). It only
@@ -244,109 +248,42 @@ void forEachBaseSetting(SettingVisitor visit, void* context) {
   emit(SettingInfo::Toggle(StrId::STR_FRONTLIGHT, &CrossPointSettings::frontlightOn, "frontlightOn",
                            StrId::STR_FRONTLIGHT));
 
-  // --- KOReader Sync (web-only, uses KOReaderCredentialStore) ---
+  // --- Readwise Login (web settings, uses ReadwiseCredentialStore) ---
   emit(SettingInfo::DynamicString(
-      StrId::STR_KOREADER_USERNAME, [] { return KOREADER_STORE.getUsername(); },
-      [](const std::string& v) {
-        KOREADER_STORE.setCredentials(v, KOREADER_STORE.getPassword());
-        KOREADER_STORE.saveToFile();
-      },
-      "koUsername", StrId::STR_KOREADER_SYNC));
-  emit(SettingInfo::DynamicString(
-           StrId::STR_KOREADER_PASSWORD, [] { return KOREADER_STORE.getPassword(); },
+           StrId::STR_READWISE_ENTER_TOKEN, [] { return READWISE_STORE.getToken(); },
            [](const std::string& v) {
-             KOREADER_STORE.setCredentials(KOREADER_STORE.getUsername(), v);
-             KOREADER_STORE.saveToFile();
+             READWISE_STORE.setToken(v);
+             READWISE_STORE.saveToFile();
            },
-           "koPassword", StrId::STR_KOREADER_SYNC)
+           "readwiseToken", StrId::STR_READWISE_LOGIN)
            .withObfuscated());
-  emit(SettingInfo::DynamicString(
-      StrId::STR_SYNC_SERVER_URL, [] { return KOREADER_STORE.getServerUrl(); },
-      [](const std::string& v) {
-        KOREADER_STORE.setServerUrl(v);
-        KOREADER_STORE.saveToFile();
-      },
-      "koServerUrl", StrId::STR_KOREADER_SYNC));
-  emit(SettingInfo::DynamicString(
-      StrId::STR_KOREADER_CUSTOM_HEADER_1_NAME, [] { return KOREADER_STORE.getCustomHeaders()[0].name; },
-      [](const std::string& v) {
-        KOREADER_STORE.setCustomHeader(0, v, KOREADER_STORE.getCustomHeaders()[0].value);
-        KOREADER_STORE.saveToFile();
-      },
-      "koHeader1Name", StrId::STR_KOREADER_SYNC));
-  emit(SettingInfo::DynamicString(
-           StrId::STR_KOREADER_CUSTOM_HEADER_1_VALUE, [] { return KOREADER_STORE.getCustomHeaders()[0].value; },
-           [](const std::string& v) {
-             KOREADER_STORE.setCustomHeader(0, KOREADER_STORE.getCustomHeaders()[0].name, v);
-             KOREADER_STORE.saveToFile();
-           },
-           "koHeader1Value", StrId::STR_KOREADER_SYNC)
-           .withObfuscated());
-  emit(SettingInfo::DynamicString(
-      StrId::STR_KOREADER_CUSTOM_HEADER_2_NAME, [] { return KOREADER_STORE.getCustomHeaders()[1].name; },
-      [](const std::string& v) {
-        KOREADER_STORE.setCustomHeader(1, v, KOREADER_STORE.getCustomHeaders()[1].value);
-        KOREADER_STORE.saveToFile();
-      },
-      "koHeader2Name", StrId::STR_KOREADER_SYNC));
-  emit(SettingInfo::DynamicString(
-           StrId::STR_KOREADER_CUSTOM_HEADER_2_VALUE, [] { return KOREADER_STORE.getCustomHeaders()[1].value; },
-           [](const std::string& v) {
-             KOREADER_STORE.setCustomHeader(1, KOREADER_STORE.getCustomHeaders()[1].name, v);
-             KOREADER_STORE.saveToFile();
-           },
-           "koHeader2Value", StrId::STR_KOREADER_SYNC)
-           .withObfuscated());
-  emit(SettingInfo::DynamicEnum(
-      StrId::STR_SERVER_TYPE, {StrId::STR_CROSSPOINT, StrId::STR_KOSYNC_SERVER, StrId::STR_OTHER},
-      [] { return static_cast<uint8_t>(KOREADER_STORE.getServerType()); },
-      [](uint8_t v) {
-        KOREADER_STORE.setServerType(static_cast<KOReaderServerType>(v));
-        KOREADER_STORE.saveToFile();
-      },
-      "koServerType", StrId::STR_KOREADER_SYNC));
-  emit(SettingInfo::DynamicEnum(
-      StrId::STR_DOCUMENT_MATCHING, {StrId::STR_FILENAME, StrId::STR_BINARY},
-      [] { return static_cast<uint8_t>(KOREADER_STORE.getMatchMethod()); },
-      [](uint8_t v) {
-        KOREADER_STORE.setMatchMethod(static_cast<DocumentMatchMethod>(v));
-        KOREADER_STORE.saveToFile();
-      },
-      "koMatchMethod", StrId::STR_KOREADER_SYNC));
-  emit(SettingInfo::DynamicEnum(
-      StrId::STR_SEND_METADATA, {StrId::STR_STATE_OFF, StrId::STR_STATE_ON},
-      [] { return static_cast<uint8_t>(KOREADER_STORE.getSendMetadata()); },
-      [](uint8_t v) {
-        KOREADER_STORE.setSendMetadata(v != 0);
-        KOREADER_STORE.saveToFile();
-      },
-      "koSendMetadata", StrId::STR_KOREADER_SYNC));
-  emit(SettingInfo::DynamicEnum(
-      StrId::STR_SYNC_BEHAVIOR, {StrId::STR_ASK_EVERY_TIME, StrId::STR_SMART_SYNC},
-      [] { return static_cast<uint8_t>(KOREADER_STORE.getSyncBehavior()); },
-      [](uint8_t v) {
-        KOREADER_STORE.setSyncBehavior(static_cast<KOReaderSyncBehavior>(v));
-        KOREADER_STORE.saveToFile();
-      },
-      "koSyncBehavior", StrId::STR_KOREADER_SYNC));
-  emit(SettingInfo::DynamicEnum(
-      StrId::STR_SYNC_CLIPPINGS, {StrId::STR_STATE_OFF, StrId::STR_STATE_ON},
-      [] { return static_cast<uint8_t>(KOREADER_STORE.getSyncClippings()); },
-      [](uint8_t v) {
-        if (KOREADER_STORE.getSyncClippings() == (v != 0)) return;
-        KOREADER_STORE.setSyncClippings(v != 0);
-        KOREADER_STORE.saveToFile();
-      },
-      "koSyncClippings", StrId::STR_KOREADER_SYNC));
   emit(SettingInfo::DynamicEnum(
       StrId::STR_SYNC_ON_SLEEP, {StrId::STR_STATE_OFF, StrId::STR_STATE_ON},
-      [] { return static_cast<uint8_t>(KOREADER_STORE.getSyncOnSleep()); },
+      [] { return static_cast<uint8_t>(READWISE_STORE.getSyncOnSleep()); },
       [](uint8_t v) {
-        if (KOREADER_STORE.getSyncOnSleep() == (v != 0)) return;
-        KOREADER_STORE.setSyncOnSleep(v != 0);
-        KOREADER_STORE.saveToFile();
+        if (READWISE_STORE.getSyncOnSleep() == (v != 0)) return;
+        READWISE_STORE.setSyncOnSleep(v != 0);
+        READWISE_STORE.saveToFile();
       },
-      "koSyncOnSleep", StrId::STR_KOREADER_SYNC));
+      "readwiseSyncOnSleep", StrId::STR_READWISE_LOGIN));
+  emit(SettingInfo::DynamicEnum(
+      StrId::STR_READWISE_PUBLISH_FEED, {StrId::STR_STATE_OFF, StrId::STR_STATE_ON},
+      [] { return static_cast<uint8_t>(READWISE_STORE.getPublishToFeed()); },
+      [](uint8_t v) {
+        if (READWISE_STORE.getPublishToFeed() == (v != 0)) return;
+        READWISE_STORE.setPublishToFeed(v != 0);
+        READWISE_STORE.saveToFile();
+      },
+      "readwisePublishToFeed", StrId::STR_READWISE_LOGIN));
+  emit(SettingInfo::DynamicEnum(
+      StrId::STR_READWISE_SYNC_HIGHLIGHTS, {StrId::STR_STATE_OFF, StrId::STR_STATE_ON},
+      [] { return static_cast<uint8_t>(READWISE_STORE.getSyncHighlights()); },
+      [](uint8_t v) {
+        if (READWISE_STORE.getSyncHighlights() == (v != 0)) return;
+        READWISE_STORE.setSyncHighlights(v != 0);
+        READWISE_STORE.saveToFile();
+      },
+      "readwiseSyncHighlights", StrId::STR_READWISE_LOGIN));
   // --- Status Bar Settings (web-only, uses StatusBarSettingsActivity) ---
   emit(SettingInfo::Toggle(StrId::STR_CHAPTER_PAGE_COUNT, &CrossPointSettings::statusBarChapterPageCount,
                            "statusBarChapterPageCount", StrId::STR_CUSTOMISE_STATUS_BAR));

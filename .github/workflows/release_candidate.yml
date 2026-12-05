@@ -43,7 +43,7 @@ jobs:
             echo "::error::Enter a release name of 1–200 characters using letters, digits, dots, underscores, or hyphens."
             exit 1
           fi
-          echo "name=crosspoint-${RELEASE_NAME}-${{ matrix.device }}" >> "$GITHUB_OUTPUT"
+          echo "name=readwise-ink-${RELEASE_NAME}-${{ matrix.device }}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v6
         with:
@@ -87,7 +87,7 @@ jobs:
           uv pip install --python ~/.platformio/penv/bin/python "pioarduino==6.1.19"
           ~/.platformio/penv/bin/pio --version
 
-      - name: Build CrossPoint Release Candidate
+      - name: Build Readwise Ink Release Candidate
         run: CROSSPOINT_RC_HASH="${GITHUB_SHA::7}" pio run -e ${{ matrix.pio_env }} -j1
 
       - name: Name release asset
