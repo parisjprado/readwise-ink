@@ -47,6 +47,14 @@ class ReadwiseClient {
   // Fetches latest progress (0..1) and catalog word_count for a Readwise Books id.
   bool getBookProgress(int64_t bookId, float& progressOut, int32_t& wordCountOut);
 
+  // Fetches the furthest reading position (0..1) Readwise holds for a book, from Reader
+  // (readerDocId) and Readwise Books (bookId). progressOut is <0 when Readwise has no
+  // position. wordCountOut, readerProgressOut, and booksProgressOut (all optional) receive
+  // the individual values when known. Returns false only when no lookup succeeded.
+  bool getRemoteProgress(const std::string& readerDocId, int64_t bookId, float& progressOut,
+                         int32_t* wordCountOut = nullptr, float* readerProgressOut = nullptr,
+                         float* booksProgressOut = nullptr);
+
   // Updates book shelf/status (e.g. "finished") via PATCH /books/api/v1/books.
   bool updateBookStatus(int64_t bookId, const char* status, const std::string& finishedAtIso = "");
 
@@ -74,6 +82,8 @@ class ReadwiseClient {
   bool ensureBuffer() const;
   int requestJson(const char* method, const std::string& url, const std::string& authHeader, const char* payload,
                   size_t payloadLen, JsonDocument* outDoc, const JsonDocument* filter = nullptr);
+  int requestStream(const char* method, const std::string& url, const std::string& authHeader,
+                    const std::function<bool(const uint8_t* data, size_t len)>& onChunk);
 
   mutable char* buffer = nullptr;
   std::unique_ptr<freeink::SecureHttpClient> http;

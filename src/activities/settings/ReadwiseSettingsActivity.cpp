@@ -27,8 +27,9 @@ constexpr int IDX_QR_LOGIN = 2;
 constexpr int IDX_SYNC_ON_SLEEP = 3;
 constexpr int IDX_PUBLISH_FEED = 4;
 constexpr int IDX_SYNC_HIGHLIGHTS = 5;
-constexpr int IDX_SYNC_NOW = 6;
-constexpr int IDX_SIGN_OUT = 7;
+constexpr int IDX_PROGRESS_SYNC = 6;
+constexpr int IDX_SYNC_NOW = 7;
+constexpr int IDX_SIGN_OUT = 8;
 }  // namespace
 
 ReadwiseSettingsActivity::ReadwiseSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
@@ -43,7 +44,7 @@ void ReadwiseSettingsActivity::onEnter() {
 
 void ReadwiseSettingsActivity::rebuildRows() {
   const bool signedIn = READWISE_STORE.hasToken();
-  itemCount = signedIn ? 8 : 7;
+  itemCount = signedIn ? 9 : 8;
 
   rowItems_[IDX_STATUS].label = tr(STR_READWISE_STATUS);
   rowItems_[IDX_ENTER_TOKEN].label = tr(STR_READWISE_ENTER_TOKEN);
@@ -51,6 +52,7 @@ void ReadwiseSettingsActivity::rebuildRows() {
   rowItems_[IDX_SYNC_ON_SLEEP].label = tr(STR_SYNC_ON_SLEEP);
   rowItems_[IDX_PUBLISH_FEED].label = tr(STR_READWISE_PUBLISH_FEED);
   rowItems_[IDX_SYNC_HIGHLIGHTS].label = tr(STR_READWISE_SYNC_HIGHLIGHTS);
+  rowItems_[IDX_PROGRESS_SYNC].label = tr(STR_READWISE_PROGRESS_SYNC);
   rowItems_[IDX_SYNC_NOW].label = tr(STR_READWISE_SYNC_NOW);
   rowItems_[IDX_SIGN_OUT].label = tr(STR_READWISE_SIGN_OUT);
 
@@ -224,6 +226,13 @@ void ReadwiseSettingsActivity::activateIndex(const int index) {
       READWISE_STORE.saveToFile();
       requestUpdate();
       break;
+    case IDX_PROGRESS_SYNC:
+      READWISE_STORE.setProgressSyncMode(READWISE_STORE.isProgressSyncManual()
+                                             ? ReadwiseCredentialStore::PROGRESS_SYNC_AUTO
+                                             : ReadwiseCredentialStore::PROGRESS_SYNC_MANUAL);
+      READWISE_STORE.saveToFile();
+      requestUpdate();
+      break;
     case IDX_SYNC_NOW:
       runManualSync();
       break;
@@ -255,6 +264,8 @@ void ReadwiseSettingsActivity::buildScreen(UiScreen& screen) {
   rowValues_[IDX_SYNC_ON_SLEEP].clear();
   rowValues_[IDX_PUBLISH_FEED].clear();
   rowValues_[IDX_SYNC_HIGHLIGHTS].clear();
+  rowValues_[IDX_PROGRESS_SYNC] =
+      READWISE_STORE.isProgressSyncManual() ? tr(STR_READWISE_PROGRESS_MANUAL) : tr(STR_READWISE_PROGRESS_AUTO);
   rowValues_[IDX_SYNC_NOW].clear();
   rowValues_[IDX_SIGN_OUT].clear();
 

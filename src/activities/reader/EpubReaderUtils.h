@@ -44,7 +44,10 @@ inline bool saveProgress(const Epub& epub, int spineIndex, int pageNumber, int p
   return true;
 }
 
-inline bool applyRemoteProgressRatio(const std::string& epubPath, const float progress, const bool buildIfMissing) {
+// landedProgressOut (optional) receives the position this device actually opens at, which
+// is the start of the chapter containing `progress` and so can sit a little behind it.
+inline bool applyRemoteProgressRatio(const std::string& epubPath, const float progress, const bool buildIfMissing,
+                                     float* landedProgressOut = nullptr) {
   const float clamped = std::clamp(progress, 0.0f, 0.999f);
   // Heap-allocate Epub so buildIfMissing metadata parsing does not overflow the 8 KB C3 loopTask stack.
   auto epub = std::make_shared<Epub>(epubPath, "/.crosspoint");
@@ -61,7 +64,12 @@ inline bool applyRemoteProgressRatio(const std::string& epubPath, const float pr
       std::min<size_t>(bookSize - 1, static_cast<size_t>(std::round(static_cast<double>(bookSize) * clamped)));
   int targetSpine = epub->getSpineIndexForSize(targetSize);
   if (targetSpine < 0) targetSpine = spineCount - 1;
-  return saveProgress(*epub, targetSpine, 0, 0);
+  if (!saveProgress(*epub, targetSpine, 0, 0)) return false;
+  if (landedProgressOut) {
+    // Same rounding the reader uses for its basis-point progress.
+    *landedProgressOut = std::floor(epub->calculateProgress(targetSpine, 0.0f) * 10000.0f + 0.5f) / 10000.0f;
+  }
+  return true;
 }
 
 inline const PageLink* linkAtPoint(const std::vector<PageLink>& links, const int x, const int y, const int marginLeft,

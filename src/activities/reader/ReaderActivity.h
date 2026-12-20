@@ -26,13 +26,18 @@ class ReaderActivity : public Activity {
   // reading time or progress.
   struct ReadwiseSessionState {
     uint32_t openedMs = 0;
-    uint32_t lastActiveMs = 0;
+    uint32_t anchorMs = 0;
     uint32_t lastCheckpointMs = 0;
     uint32_t activeSeconds = 0;
+    uint16_t anchorProgressBp = 0;
     uint16_t startProgressBp = 0;
     uint16_t endProgressBp = 0;
+    bool hasAnchor = false;
+    bool pendingForward = false;
     bool active = false;
   } rwSession;
+  int16_t rwOpenedBp = -1;
+  int16_t rwLastBp = -1;
   std::atomic<bool> rwCheckpointDue{false};
   bool rwSidecarLoaded = false;
   int64_t rwCachedBookId = 0;
@@ -40,6 +45,8 @@ class ReaderActivity : public Activity {
   std::string rwCachedIsbn;
   std::atomic<bool> pageRendered{false};
   bool bookRemembered = false;
+  bool hasPositionChangedSinceOpen() const { return rwOpenedBp >= 0 && rwLastBp >= 0 && rwLastBp != rwOpenedBp; }
+  int lastRenderedProgressBp() const { return rwLastBp; }
   void markPageRendered() { pageRendered.store(true, std::memory_order_release); }
   void rememberBookOnceRendered();
   void ensureRwSidecarLoaded();

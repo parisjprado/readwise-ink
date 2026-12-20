@@ -13,9 +13,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
+#include "ReadwiseCatalogMatch.h"
 #include "ReadwiseCredentialStore.h"
 #include "ReadwiseDeviceInfo.h"
+#include "ReadwiseReaderListParser.h"
 #include "network/HttpDownloader.h"
 #include "network/WifiPowerSaveGuard.h"
 
@@ -29,8 +32,14 @@ constexpr char RESP_SPILL_PATH[] = "/.crosspoint/rw_resp.tmp";
 constexpr uint32_t HTTP_TIMEOUT_MS = 15000;
 #if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
 constexpr size_t MAX_CLOUD_BOOKS = 80;
+constexpr int READER_PAGE_LIMIT = 25;
+constexpr int BOOKS_PAGE_LIMIT = 25;
+constexpr int BOOKS_PASS2_MAX_PAGES = 5;
 #else
 constexpr size_t MAX_CLOUD_BOOKS = 160;
+constexpr int READER_PAGE_LIMIT = 50;
+constexpr int BOOKS_PAGE_LIMIT = 100;
+constexpr int BOOKS_PASS2_MAX_PAGES = 6;
 #endif
 
 struct HalFileJsonReader {
@@ -71,17 +80,6 @@ struct HalFileJsonReader {
   }
 };
 
-std::string normalizeMatchKey(const std::string& input) {
-  std::string out;
-  out.reserve(input.size());
-  for (unsigned char c : input) {
-    if (std::isalnum(c)) {
-      out.push_back(static_cast<char>(std::tolower(c)));
-    }
-  }
-  return out;
-}
-
 std::string sanitizeFilename(const std::string& title, const std::string& fallbackId) {
   std::string out;
   out.reserve(std::min<size_t>(title.size(), 80));
@@ -113,11 +111,6 @@ std::string urlEncodeParam(const std::string& s) {
     }
   }
   return out;
-}
-
-bool matchBookStrings(const std::string& a, const std::string& b) {
-  if (a.empty() || b.empty()) return false;
-  return normalizeMatchKey(a) == normalizeMatchKey(b);
 }
 }  // namespace
 
@@ -267,6 +260,42 @@ int ReadwiseClient::requestJson(const char* method, const std::string& url, cons
     }
   } else if (spilledToSd) {
     Storage.remove(RESP_SPILL_PATH);
+  }
+  return status;
+}
+
+int ReadwiseClient::requestStream(const char* method, const std::string& url, const std::string& authHeader,
+                                  const std::function<bool(const uint8_t* data, size_t len)>& onChunk) {
+  if (!http) return -1;
+  HalPowerManager::Lock powerLock;
+  WifiPowerSaveGuard psGuard;
+  if (!http->begin(url)) {
+    LOG_ERR("RW", "Invalid URL: %s", url.c_str());
+    return -1;
+  }
+  if (!authHeader.empty()) {
+    http->addHeader("Authorization", authHeader);
+  }
+  http->addHeader("Accept", "application/json");
+
+  bool consumerFailed = false;
+  const int status = http->sendRequest(method, nullptr, 0, [&](const uint8_t* data, const size_t len) {
+    if (onChunk && !onChunk(data, len)) {
+      consumerFailed = true;
+      return false;
+    }
+    return true;
+  });
+  if (status < 0) {
+    LOG_ERR("RW", "%s %s transport error %d", method, url.c_str(), status);
+    return status;
+  }
+  if (consumerFailed && status >= 200 && status < 300) {
+    return -4;
+  }
+  if (status >= 200 && status < 300 && !http->responseComplete()) {
+    LOG_ERR("RW", "%s %s incomplete response", method, url.c_str());
+    return -2;
   }
   return status;
 }
@@ -447,6 +476,45 @@ bool ReadwiseClient::getBookProgress(const int64_t bookId, float& progressOut, i
   return true;
 }
 
+bool ReadwiseClient::getRemoteProgress(const std::string& readerDocId, const int64_t bookId, float& progressOut,
+                                       int32_t* wordCountOut, float* readerProgressOut, float* booksProgressOut) {
+  progressOut = -1.0f;
+  if (wordCountOut) *wordCountOut = 0;
+  if (readerProgressOut) *readerProgressOut = -1.0f;
+  if (booksProgressOut) *booksProgressOut = -1.0f;
+  if ((readerDocId.empty() && bookId <= 0) || !READWISE_STORE.hasToken() || !ready()) return false;
+
+  // Reader and Readwise Books record position separately, and a phone may write
+  // to either one. The furthest value is the best view of "where I left off".
+  bool anyOk = false;
+  float readerProg = -1.0f;
+  float booksProg = -1.0f;
+  if (!readerDocId.empty()) {
+    JsonDocument filter;
+    filter["results"][0]["reading_progress"] = true;
+    JsonDocument resp;
+    const std::string url = std::string(READER_API_BASE) + "/list/?id=" + urlEncodeParam(readerDocId);
+    if (requestJson("GET", url, READWISE_STORE.getAuthHeader(), nullptr, 0, &resp, &filter) == 200) {
+      anyOk = true;
+      const JsonArrayConst results = resp["results"].as<JsonArrayConst>();
+      if (!results.isNull() && results.size() > 0 && !results[0]["reading_progress"].isNull()) {
+        readerProg = std::clamp(results[0]["reading_progress"].as<float>(), 0.0f, 1.0f);
+      }
+    }
+  }
+  if (bookId > 0) {
+    int32_t wordCount = 0;
+    if (getBookProgress(bookId, booksProg, wordCount)) {
+      anyOk = true;
+      if (wordCountOut) *wordCountOut = wordCount;
+    }
+  }
+  if (readerProgressOut) *readerProgressOut = readerProg;
+  if (booksProgressOut) *booksProgressOut = booksProg;
+  progressOut = std::max(readerProg, booksProg);
+  return anyOk;
+}
+
 bool ReadwiseClient::updateBookStatus(const int64_t bookId, const char* status, const std::string& finishedAtIso) {
   if (bookId <= 0 || !status || !READWISE_STORE.hasToken() || !ready()) return false;
 
@@ -495,128 +563,130 @@ bool ReadwiseClient::fetchCloudBooks(std::vector<CloudBook>& out, std::string& e
     return false;
   }
 
-  // Load existing cache to preserve localPath mappings for already-downloaded books.
-  std::vector<CloudBook> cached;
-  loadCloudLibraryCache(cached);
-  out.reserve(std::min<size_t>(MAX_CLOUD_BOOKS, std::max<size_t>(cached.size(), 16)));
+  std::vector<ReadingShelf> cachedShelves;
+  {
+    // Scope cached entries and readerFilter to Reader v3 paging so they are freed before Books v1 starts.
+    std::vector<CloudBook> cached;
+    loadCloudLibraryCache(cached);
+    const size_t expected = std::min<size_t>(MAX_CLOUD_BOOKS, std::max<size_t>(cached.size(), 16));
+    out.reserve(expected);
+    cachedShelves.reserve(expected);
 
-  JsonDocument readerFilter;
-  readerFilter["nextPageCursor"] = true;
-  readerFilter["results"][0]["id"] = true;
-  readerFilter["results"][0]["title"] = true;
-  readerFilter["results"][0]["author"] = true;
-  readerFilter["results"][0]["reading_progress"] = true;
-  readerFilter["results"][0]["word_count"] = true;
-
-  std::string cursor;
-  for (int page = 0; page < 8 && out.size() < MAX_CLOUD_BOOKS; ++page) {
-    std::string url = std::string(READER_API_BASE) + "/list/?category=epub&limit=25";
-    if (!cursor.empty()) {
-      url += "&pageCursor=" + urlEncodeParam(cursor);
-    }
-    JsonDocument resp;
-    const int code = requestJson("GET", url, READWISE_STORE.getAuthHeader(), nullptr, 0, &resp, &readerFilter);
-    if (code == 401) {
-      errorOut = "Invalid Readwise token";
-      return false;
-    }
-    if (code != 200) {
-      errorOut = code < 0 ? "Connection failed" : ("HTTP " + std::to_string(code));
-      return false;
-    }
-    const JsonArrayConst results = resp["results"].as<JsonArrayConst>();
-    for (JsonObjectConst obj : results) {
-      if (out.size() >= MAX_CLOUD_BOOKS) break;
-      CloudBook b;
-      b.readerDocId = obj["id"] | "";
-      b.title = obj["title"] | "";
-      b.author = obj["author"] | "";
-      b.readingProgress = std::clamp(obj["reading_progress"] | 0.0f, 0.0f, 1.0f);
-      b.wordCount = obj["word_count"] | static_cast<int32_t>(0);
-      if (b.readerDocId.empty() || b.title.empty()) continue;
-
-      // Check if previously downloaded in /Readwise or cached.
-      for (const auto& old : cached) {
-        if (old.readerDocId == b.readerDocId && !old.localPath.empty() && Storage.exists(old.localPath.c_str())) {
-          b.localPath = old.localPath;
-          b.bookId = old.bookId;
-          b.shelf = old.shelf;
-          break;
-        }
+    std::string cursor;
+    for (int page = 0; page < 8 && out.size() < MAX_CLOUD_BOOKS; ++page) {
+      std::string url = std::string(READER_API_BASE) +
+                        "/list/?category=epub&withRawSourceUrl=true&limit=" + std::to_string(READER_PAGE_LIMIT);
+      if (!cursor.empty()) {
+        url += "&pageCursor=" + urlEncodeParam(cursor);
       }
-      if (b.localPath.empty()) {
-        const std::string candidate =
-            std::string(READWISE_DOWNLOAD_DIR) + "/" + sanitizeFilename(b.title, b.readerDocId);
-        if (Storage.exists(candidate.c_str())) {
-          b.localPath = candidate;
-        }
+      const size_t pageStart = out.size();
+      ReadwiseReaderListParser parser(out, MAX_CLOUD_BOOKS);
+      if (!parser.ready()) {
+        errorOut = "Low memory";
+        return false;
       }
-      out.push_back(std::move(b));
-    }
-
-    const char* nextCursor = resp["nextPageCursor"] | "";
-    if (nextCursor[0] == '\0') break;
-    cursor = nextCursor;
-  }
-  cached.clear();
-  cached.shrink_to_fit();
-
-  // Best-effort cross-reference with Readwise Books API v1 to attach numeric book_id,
-  // authoritative reading shelf ("currently_reading" vs Library), and latest Books progress.
-  JsonDocument booksFilter;
-  booksFilter["next"] = true;
-  booksFilter["results"][0]["id"] = true;
-  booksFilter["results"][0]["title"] = true;
-  booksFilter["results"][0]["author"] = true;
-  booksFilter["results"][0]["status"] = true;
-  booksFilter["results"][0]["progress"] = true;
-  booksFilter["results"][0]["creation_origin"] = true;
-  booksFilter["results"][0]["product"]["word_count"] = true;
-
-  std::vector<uint8_t> v1Matched(out.size(), 0);
-  size_t remainingUnmatched = out.size();
-  std::string booksUrl = std::string(BOOKS_API_BASE) + "/books?limit=50";
-  for (int page = 0; page < 8 && !booksUrl.empty() && remainingUnmatched > 0; ++page) {
-    JsonDocument resp;
-    const int code = requestJson("GET", booksUrl, READWISE_STORE.getAuthHeader(), nullptr, 0, &resp, &booksFilter);
-    if (code != 200) break;
-    const JsonArrayConst results = resp["results"].as<JsonArrayConst>();
-    for (JsonObjectConst obj : results) {
-      if (remainingUnmatched == 0) break;
-      const int64_t bid = obj["id"] | static_cast<int64_t>(0);
-      const std::string bTitle = obj["title"] | "";
-      const std::string bAuthor = obj["author"] | "";
-      if (bid <= 0 || bTitle.empty()) continue;
-
-      size_t matchedIdx = out.size();
-      for (size_t idx = 0; idx < out.size(); ++idx) {
-        if (!v1Matched[idx] && out[idx].bookId > 0 && out[idx].bookId == bid) {
-          matchedIdx = idx;
-          break;
-        }
+      const int code = requestStream("GET", url, READWISE_STORE.getAuthHeader(),
+                                     [&parser](const uint8_t* data, const size_t len) {
+                                       return parser.feed(reinterpret_cast<const char*>(data), len);
+                                     });
+      if (code == 401) {
+        errorOut = "Invalid Readwise token";
+        return false;
       }
-      if (matchedIdx == out.size()) {
-        for (size_t idx = 0; idx < out.size(); ++idx) {
-          if (v1Matched[idx] || out[idx].bookId > 0) continue;
-          auto& cloud = out[idx];
-          if (matchBookStrings(cloud.title, bTitle) &&
-              (cloud.author.empty() || bAuthor.empty() || matchBookStrings(cloud.author, bAuthor))) {
-            matchedIdx = idx;
+      if (code != 200) {
+        errorOut = code < 0 ? "Connection failed" : ("HTTP " + std::to_string(code));
+        return false;
+      }
+      if (!parser.isComplete()) {
+        errorOut = "Connection failed";
+        return false;
+      }
+      for (size_t i = pageStart; i < out.size(); ++i) {
+        CloudBook& b = out[i];
+        // Preserve verified SD path, cached bookId hints, and prior shelf only for transient fallback.
+        ReadingShelf prevShelf = ReadingShelf::Unknown;
+        for (const auto& old : cached) {
+          if (old.readerDocId == b.readerDocId) {
+            if (!old.localPath.empty() && Storage.exists(old.localPath.c_str())) {
+              b.localPath = old.localPath;
+            }
+            if (old.bookId > 0) {
+              b.bookId = old.bookId;
+            }
+            prevShelf = old.shelf;
             break;
           }
         }
+        if (b.localPath.empty()) {
+          const std::string candidate =
+              std::string(READWISE_DOWNLOAD_DIR) + "/" + sanitizeFilename(b.title, b.readerDocId);
+          if (Storage.exists(candidate.c_str())) {
+            b.localPath = candidate;
+          }
+        }
+        if (!b.localPath.empty()) {
+          b.drmProtected = false;
+        }
+        cachedShelves.push_back(prevShelf);
       }
-      if (matchedIdx == out.size()) continue;
 
-      v1Matched[matchedIdx] = 1;
-      --remainingUnmatched;
-      auto& cloud = out[matchedIdx];
-      cloud.bookId = bid;
-      const char* st = obj["status"] | "";
-      if (st[0] != '\0') {
-        cloud.shelf =
-            (strcmp(st, "currently_reading") == 0) ? ReadingShelf::CurrentlyReading : ReadingShelf::Library;
+      if (parser.nextPageCursor().empty()) break;
+      cursor = parser.nextPageCursor();
+    }
+  }
+
+  if (out.empty()) {
+    close();
+    saveCloudLibraryCache(out);
+    return true;
+  }
+
+  // Recover bookId hints from downloaded sidecars outside the Reader JSON/cache peak window.
+  for (auto& b : out) {
+    if (b.bookId <= 0 && !b.localPath.empty()) {
+      BookSidecar sidecar;
+      if (loadBookSidecar(b.localPath, sidecar) && sidecar.readerDocId == b.readerDocId && sidecar.bookId > 0) {
+        b.bookId = sidecar.bookId;
       }
+    }
+  }
+
+  auto matchScratch = makeUniqueNoThrow<BookMatchScratch>();
+  if (!matchScratch) {
+    for (size_t i = 0; i < out.size() && i < cachedShelves.size(); ++i) {
+      out[i].shelf = cachedShelves[i];
+    }
+    close();
+    sortCloudBooks(out);
+    return true;
+  }
+
+  std::vector<int64_t> hintBookIds;
+  hintBookIds.reserve(out.size());
+  for (const auto& b : out) {
+    hintBookIds.push_back(b.bookId);
+  }
+  std::vector<uint8_t> matchScore(out.size(), 0);
+
+  bool booksCrOk = true;
+  int booksLastCode = 200;
+  {
+    // Cross-reference with Readwise Books API v1: Pass 1 fetches the entire "currently_reading"
+    // shelf directly; Pass 2 backfills bookId/wordCount/progress for remaining Library books.
+    JsonDocument booksFilter;
+    booksFilter["next"] = true;
+    booksFilter["results"][0]["id"] = true;
+    booksFilter["results"][0]["title"] = true;
+    booksFilter["results"][0]["author"] = true;
+    booksFilter["results"][0]["status"] = true;
+    booksFilter["results"][0]["progress"] = true;
+    booksFilter["results"][0]["creation_origin"] = true;
+    booksFilter["results"][0]["product"]["title"] = true;
+    booksFilter["results"][0]["product"]["author"] = true;
+    booksFilter["results"][0]["product"]["word_count"] = true;
+
+    auto applyV1Metadata = [](CloudBook& cloud, const int64_t bid, JsonObjectConst obj) {
+      cloud.bookId = bid;
       if (!obj["progress"].isNull()) {
         cloud.readingProgress = std::max(cloud.readingProgress, std::clamp(obj["progress"].as<float>(), 0.0f, 1.0f));
       }
@@ -624,15 +694,122 @@ bool ReadwiseClient::fetchCloudBooks(std::vector<CloudBook>& out, std::string& e
         const int32_t wc = obj["product"]["word_count"].as<int32_t>();
         if (wc > 0) cloud.wordCount = wc;
       }
+    };
+
+    auto runBooksV1Pass = [&](const std::string& initialUrl, const int maxPages, const bool currentlyReadingPass,
+                              size_t& remainingUnmatched, size_t& crMatched, int& lastHttpCode) -> bool {
+      std::string booksUrl = initialUrl;
+      lastHttpCode = 200;
+      for (int page = 0; page < maxPages && !booksUrl.empty(); ++page) {
+        if (!currentlyReadingPass && remainingUnmatched == 0) break;
+        JsonDocument resp;
+        const int code = requestJson("GET", booksUrl, READWISE_STORE.getAuthHeader(), nullptr, 0, &resp, &booksFilter);
+        if (code != 200) {
+          lastHttpCode = code;
+          return false;
+        }
+        const JsonArrayConst results = resp["results"].as<JsonArrayConst>();
+        for (JsonObjectConst obj : results) {
+          if (!currentlyReadingPass && remainingUnmatched == 0) break;
+          const int64_t bid = obj["id"] | static_cast<int64_t>(0);
+          const char* st = obj["status"] | "";
+          if (bid <= 0) continue;
+          if (currentlyReadingPass ? (strcmp(st, "currently_reading") != 0)
+                                   : (strcmp(st, "deleted") == 0 || strcmp(st, "currently_reading") == 0)) {
+            continue;
+          }
+
+          const char* bTitleRaw = obj["title"] | "";
+          const char* bAuthorRaw = obj["author"] | "";
+          const JsonObjectConst prod = obj["product"].as<JsonObjectConst>();
+          const char* pTitleRaw = !prod.isNull() ? (prod["title"] | "") : "";
+          const char* pAuthorRaw = !prod.isNull() ? (prod["author"] | "") : "";
+          if (bTitleRaw[0] == '\0' && pTitleRaw[0] == '\0') continue;
+
+          const char* origin = obj["creation_origin"] | "";
+          BooksV1Candidate cand;
+          cand.bookId = bid;
+          cand.title = bTitleRaw;
+          cand.author = bAuthorRaw;
+          cand.productTitle = pTitleRaw;
+          cand.productAuthor = pAuthorRaw;
+          cand.isEbookOrigin = strcmp(origin, "uploaded_ebook") == 0 || strcmp(origin, "bookstore_ebook") == 0;
+
+          size_t bestIdx = out.size();
+          uint8_t bestScore = 0;
+          for (size_t idx = 0; idx < out.size(); ++idx) {
+            if (!currentlyReadingPass && out[idx].shelf == ReadingShelf::CurrentlyReading) continue;
+            const uint8_t s =
+                scoreBooksV1Entry(out[idx].title, out[idx].author, hintBookIds[idx], cand, *matchScratch);
+            if (s > matchScore[idx] && s > bestScore) {
+              bestScore = s;
+              bestIdx = idx;
+            }
+          }
+          if (bestIdx >= out.size()) continue;
+
+          if (matchScore[bestIdx] == 0 && remainingUnmatched > 0) --remainingUnmatched;
+          matchScore[bestIdx] = bestScore;
+          if (currentlyReadingPass) {
+            if (out[bestIdx].shelf != ReadingShelf::CurrentlyReading) ++crMatched;
+            out[bestIdx].shelf = ReadingShelf::CurrentlyReading;
+          }
+          applyV1Metadata(out[bestIdx], bid, obj);
+        }
+        const char* nextUrl = resp["next"] | "";
+        booksUrl = nextUrl[0] != '\0' ? std::string(nextUrl) : std::string();
+      }
+      return true;
+    };
+
+    size_t crMatched = 0;
+    size_t unusedRemaining = out.size();
+    booksCrOk = runBooksV1Pass(
+        std::string(BOOKS_API_BASE) + "/books?status=currently_reading&limit=" + std::to_string(BOOKS_PAGE_LIMIT), 5,
+        true, unusedRemaining, crMatched, booksLastCode);
+
+    LOG_INF("RW", "Books v1 currently_reading: ok=%d http=%d matched=%u/%u", booksCrOk ? 1 : 0, booksLastCode,
+            static_cast<unsigned>(crMatched), static_cast<unsigned>(out.size()));
+    if (booksCrOk) {
+      for (auto& book : out) {
+        if (book.shelf != ReadingShelf::CurrentlyReading) {
+          book.shelf = ReadingShelf::Library;
+        }
+      }
+      std::vector<ReadingShelf>().swap(cachedShelves);
+    } else {
+      if (booksLastCode != 403) {
+        for (size_t i = 0; i < out.size() && i < cachedShelves.size(); ++i) {
+          if (out[i].shelf == ReadingShelf::Unknown) {
+            out[i].shelf = cachedShelves[i];
+          }
+        }
+      }
+      std::vector<ReadingShelf>().swap(cachedShelves);
     }
-    const char* nextUrl = resp["next"] | "";
-    booksUrl = nextUrl[0] != '\0' ? std::string(nextUrl) : std::string();
+
+    size_t remainingUnmatched = 0;
+    for (const uint8_t s : matchScore) {
+      if (s == 0) ++remainingUnmatched;
+    }
+    if (booksCrOk && remainingUnmatched > 0) {
+      size_t unusedCr = 0;
+      int pass2Code = 200;
+      runBooksV1Pass(std::string(BOOKS_API_BASE) + "/books?limit=" + std::to_string(BOOKS_PAGE_LIMIT),
+                     BOOKS_PASS2_MAX_PAGES, false, remainingUnmatched, unusedCr, pass2Code);
+    }
   }
+
+  matchScratch.reset();
+  std::vector<int64_t>().swap(hintBookIds);
+  std::vector<uint8_t>().swap(matchScore);
 
   // Release wolfSSL TLS session before writing the cache file.
   close();
   sortCloudBooks(out);
-  saveCloudLibraryCache(out);
+  if (booksCrOk || booksLastCode == 403) {
+    saveCloudLibraryCache(out);
+  }
   return true;
 }
 
@@ -667,6 +844,7 @@ bool ReadwiseClient::downloadCloudBook(CloudBook& book, std::string& destPathOut
   resp.clear();
   filter.clear();
   if (rawUrl.empty()) {
+    book.drmProtected = true;
     if (errorOut) *errorOut = I18N.get(StrId::STR_READWISE_DRM_UNAVAILABLE);
     return false;
   }

@@ -57,6 +57,9 @@ void ReaderActivity::disableFastInitialRefresh() { pagesUntilFullRefresh = 0; }
 void ReaderActivity::notePageTurn(const bool forward, const bool succeeded) {
   RenderLock lock(*this);
   readerSession.noteTurn(forward, succeeded);
+  if (forward && succeeded) {
+    rwSession.pendingForward = true;
+  }
 }
 
 void ReaderActivity::onEnter() {
@@ -160,7 +163,7 @@ void ReaderActivity::flushRwCheckpointIfDue() {
     }
     snap = rwSession;
   }
-  if (!snap.active || snap.activeSeconds < 10) return;
+  if (!snap.active || snap.activeSeconds < 10 || snap.endProgressBp <= snap.startProgressBp) return;
 
   ensureRwSidecarLoaded();
   const uint32_t nowMs = millis();
@@ -194,14 +197,17 @@ void ReaderActivity::prepareForSleep() { flushReaderSession(); }
 void ReaderActivity::flushReaderSession() {
   rwCheckpointDue.store(false, std::memory_order_release);
   // Finalize Readwise Books session (counts final page dwell up to 5 min and
-  // works both with live RTC/NTP and offline before NTP sync).
+  // works both with live RTC/NTP and offline before NTP sync). Only sessions that
+  // actually advanced forward progress are recorded.
   if (rwSession.active) {
     const uint32_t nowMs = millis();
     const int64_t nowEpoch = trustedtime::trustedNow();
     const uint16_t curBp = static_cast<uint16_t>(std::clamp(getProgressBasisPoints(), 0, 10000));
-    if (curBp > rwSession.endProgressBp) rwSession.endProgressBp = curBp;
+    if (rwSession.pendingForward && curBp > rwSession.endProgressBp) {
+      rwSession.endProgressBp = curBp;
+    }
 
-    const uint32_t finalDwellSec = (nowMs - rwSession.lastActiveMs) / 1000;
+    const uint32_t finalDwellSec = (nowMs - rwSession.anchorMs) / 1000;
     if (finalDwellSec >= 2) {
       // Cap un-turned final page dwell at 5 minutes so leaving the reader open
       // on a table doesn't inflate reading time.
@@ -211,7 +217,7 @@ void ReaderActivity::flushReaderSession() {
     const uint32_t wallSpanSec = (nowMs - rwSession.openedMs) / 1000;
     const uint32_t pausedSec = wallSpanSec > rwSession.activeSeconds ? (wallSpanSec - rwSession.activeSeconds) : 0;
 
-    if (rwSession.activeSeconds >= 5 || rwSession.endProgressBp != rwSession.startProgressBp) {
+    if (rwSession.endProgressBp > rwSession.startProgressBp) {
       ensureRwSidecarLoaded();
 
       readwise::QueuedSession qs;
@@ -242,8 +248,8 @@ void ReaderActivity::flushReaderSession() {
       readwise::enqueueSession(qs);
     }
     readwise::clearActiveSessionCheckpoint();
-    rwSession = {};
   }
+  rwSession = {};
 
   if (!readerSession.isEmitWorthy()) {
     readerSession.reset();
@@ -373,26 +379,38 @@ void ReaderActivity::render(RenderLock&&) {
   // 8 KB C3 render stack). SD checkpoint writes happen asynchronously on loop().
   const auto updateRwSession = [this](const uint32_t nowMs, const int64_t /*nowEpoch*/, const int bpRaw) {
     const uint16_t bp = static_cast<uint16_t>(std::clamp(bpRaw, 0, 10000));
-    if (!rwSession.active) {
-      rwSession.active = true;
-      rwSession.openedMs = nowMs;
-      rwSession.lastActiveMs = nowMs;
-      rwSession.lastCheckpointMs = nowMs;
-      rwSession.activeSeconds = 0;
-      rwSession.startProgressBp = bp;
-      rwSession.endProgressBp = bp;
+    if (rwOpenedBp < 0) rwOpenedBp = static_cast<int16_t>(bp);
+    rwLastBp = static_cast<int16_t>(bp);
+    if (!rwSession.hasAnchor) {
+      rwSession.hasAnchor = true;
+      rwSession.anchorMs = nowMs;
+      rwSession.anchorProgressBp = bp;
+      rwSession.pendingForward = false;
       return;
     }
-    const uint32_t dwellSec = (nowMs - rwSession.lastActiveMs) / 1000;
-    if (dwellSec >= 2) {
-      // Cap single-page dwell at 15 min so walking away counts as paused time.
-      rwSession.activeSeconds += std::min<uint32_t>(dwellSec, 900);
+    if (rwSession.pendingForward) {
+      const uint32_t dwellSec = (nowMs - rwSession.anchorMs) / 1000;
+      if (!rwSession.active) {
+        rwSession.active = true;
+        rwSession.openedMs = rwSession.anchorMs;
+        rwSession.lastCheckpointMs = nowMs;
+        rwSession.activeSeconds = 0;
+        rwSession.startProgressBp = rwSession.anchorProgressBp;
+        rwSession.endProgressBp = std::max(rwSession.anchorProgressBp, bp);
+      }
+      if (dwellSec >= 2) {
+        // Cap single-page dwell at 15 min so walking away counts as paused time.
+        rwSession.activeSeconds += std::min<uint32_t>(dwellSec, 900);
+      }
+      if (bp > rwSession.endProgressBp) rwSession.endProgressBp = bp;
     }
-    rwSession.lastActiveMs = nowMs;
-    if (bp > rwSession.endProgressBp) rwSession.endProgressBp = bp;
+    rwSession.anchorMs = nowMs;
+    rwSession.anchorProgressBp = bp;
+    rwSession.pendingForward = false;
 
     constexpr uint32_t CHECKPOINT_INTERVAL_MS = 120000;
-    if (nowMs - rwSession.lastCheckpointMs >= CHECKPOINT_INTERVAL_MS && rwSession.activeSeconds >= 10) {
+    if (rwSession.active && nowMs - rwSession.lastCheckpointMs >= CHECKPOINT_INTERVAL_MS &&
+        rwSession.activeSeconds >= 10 && rwSession.endProgressBp > rwSession.startProgressBp) {
       rwSession.lastCheckpointMs = nowMs;
       rwCheckpointDue.store(true, std::memory_order_release);
     }

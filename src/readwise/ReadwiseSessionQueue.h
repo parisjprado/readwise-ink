@@ -15,7 +15,8 @@ struct BookSidecar {
   std::string author;
   std::string isbn;
   int32_t wordCount = 0;
-  float remoteProgress = -1.0f;  // 0.0..1.0, or <0 when unknown
+  float remoteProgress = -1.0f;       // Readwise position at the last sync, 0.0..1.0, or <0 when unknown
+  float syncedLocalProgress = -1.0f;  // This device's position at the last sync, or <0 when unknown
   int64_t lastSyncedAt = 0;
 };
 
@@ -55,6 +56,7 @@ struct CloudBook {
   int32_t wordCount = 0;
   std::string localPath;  // non-empty if already downloaded on SD
   ReadingShelf shelf = ReadingShelf::Unknown;
+  bool drmProtected = false;
 };
 
 // Sidecar helpers (<bookPath>.readwise.json)
@@ -77,6 +79,10 @@ bool hasPendingSessions();
 bool loadPendingSessions(std::vector<QueuedSession>& out, size_t maxCount = 50);
 // Rewrites the queue keeping only entries whose index was NOT marked accepted.
 bool markSessionsUploaded(const std::vector<size_t>& acceptedIndices);
+// Removes queued sessions for bookPath (and any stray zero-progress entries).
+bool dropPendingSessionsForBook(const std::string& bookPath);
+// Updates bookPath in queued sessions when a finished book moves folders.
+void renamePendingSessionBook(const std::string& fromPath, const std::string& toPath);
 
 // Cloud library cache (/.crosspoint/readwise_library.json)
 bool loadCloudLibraryCache(std::vector<CloudBook>& out);

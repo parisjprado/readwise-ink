@@ -28,6 +28,7 @@ void ReadwiseCredentialStore::toJson(JsonDocument& doc) const {
   doc["syncOnSleep"] = syncOnSleep;
   doc["publishToFeed"] = publishToFeed;
   doc["syncHighlights"] = syncHighlights;
+  doc["progressSyncMode"] = progressSyncMode;
   doc["lastSyncEpoch"] = lastSyncEpoch;
 }
 
@@ -47,6 +48,7 @@ bool ReadwiseCredentialStore::fromJson(JsonVariantConst doc) {
   syncOnSleep = doc["syncOnSleep"] | true;
   publishToFeed = doc["publishToFeed"] | true;
   syncHighlights = doc["syncHighlights"] | true;
+  setProgressSyncMode(doc["progressSyncMode"] | PROGRESS_SYNC_AUTO);
   lastSyncEpoch = doc["lastSyncEpoch"] | static_cast<int64_t>(0);
 
   if (needsResave) {

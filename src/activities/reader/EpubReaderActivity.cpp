@@ -232,6 +232,7 @@ void moveFinishedBookToReadFolder(const std::string& srcPath, const std::string&
   syncEngine::sleepBookMoved(srcPath, dstPath);
   readwise::sleepBookMoved(srcPath, dstPath);
   readwise::renamePendingHighlightBook(srcPath, dstPath);
+  readwise::renamePendingSessionBook(srcPath, dstPath);
   if (APP_STATE.openEpubPath == srcPath) {
     APP_STATE.openEpubPath = dstPath;
     APP_STATE.saveToFile();
@@ -411,7 +412,8 @@ void EpubReaderActivity::openReaderMenu() {
 
                            toggleAutoPageTurn(menu.pageTurnOption);
                            if (!result.isCancelled) {
-                             onReaderMenuConfirm(static_cast<EpubReaderMenuActivity::MenuAction>(menu.action));
+                             onReaderMenuConfirm(static_cast<EpubReaderMenuActivity::MenuAction>(menu.action),
+                                                 menu.longPress);
                            }
                          });
 }
@@ -987,7 +989,7 @@ void EpubReaderActivity::loop() {
         requestUpdate();
         break;
       case CrossPointSettings::LP_MENU_KOSYNC:
-        if (launchKOReaderSync()) {
+        if (launchKOReaderSync(/*forcePrompt=*/true)) {
           return;
         }
         break;
@@ -1202,6 +1204,7 @@ void EpubReaderActivity::jumpToPercent(int percent) {
 
   {
     RenderLock lock;
+    flushReaderSession();
     clearDeferredReposition();
     currentSpineIndex = targetSpineIndex;
     nextPageNumber = 0;
@@ -1214,6 +1217,7 @@ void EpubReaderActivity::jumpToPercent(int percent) {
 void EpubReaderActivity::applyProgressChange(const ProgressChangeResult& sync) {
   if (sync.hasVisibleTextOffset && sync.spineIndex >= 0 && sync.spineIndex < epub->getSpineItemsCount()) {
     RenderLock lock;
+    flushReaderSession();
     clearDeferredReposition();
     const auto page = section && currentSpineIndex == sync.spineIndex
                           ? section->getPageForVisibleTextOffset(sync.visibleTextOffset)
@@ -1246,6 +1250,7 @@ void EpubReaderActivity::applyProgressChange(const ProgressChangeResult& sync) {
   }
 
   RenderLock lock;
+  flushReaderSession();
   clearDeferredReposition();
 
   if (currentSpineIndex != targetSpineIndex) {
@@ -1269,7 +1274,7 @@ int EpubReaderActivity::currentTocIndex() const {
   return std::max(0, cachedSection.getTocIndexForPage(nextPageNumber));
 }
 
-void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction action) {
+void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction action, const bool longPress) {
   auto progressChangeResultHandler = [this](const ActivityResult& result) {
     loadCachedBookmarks();
     if (result.isCancelled) {
@@ -1310,6 +1315,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
             }
             const auto& chapterResult = std::get<ChapterResult>(result.data);
             RenderLock lock;
+            flushReaderSession();
             clearDeferredReposition();
             currentSpineIndex = chapterResult.spineIndex;
             pendingAnchor = chapterResult.anchor;
@@ -1409,7 +1415,7 @@ void EpubReaderActivity::onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction 
       break;
     }
     case EpubReaderMenuActivity::MenuAction::SYNC: {
-      launchKOReaderSync();
+      launchKOReaderSync(longPress);
       break;
     }
     case EpubReaderMenuActivity::MenuAction::BOOKMARKS: {
@@ -1460,7 +1466,7 @@ std::string EpubReaderActivity::getBookIsbn() const {
   return "";
 }
 
-bool EpubReaderActivity::executeCustomButtonAction(const uint8_t action) {
+bool EpubReaderActivity::executeCustomButtonAction(const uint8_t action, const bool fromLongPress) {
   switch (action) {
     case CrossPointSettings::BTN_DEFAULT:
       return false;
@@ -1510,7 +1516,7 @@ bool EpubReaderActivity::executeCustomButtonAction(const uint8_t action) {
       }
       return true;
     case CrossPointSettings::BTN_SYNC_READWISE:
-      return launchKOReaderSync();
+      return launchKOReaderSync(fromLongPress);
     case CrossPointSettings::BTN_HIGHLIGHT:
       startClipSelection();
       return true;
@@ -1580,8 +1586,10 @@ bool EpubReaderActivity::handleCustomButtons() {
       continue;
     }
 
-    if (hasLong && mappedInput.wasLongPressed(b.btn, ReaderUtils::SKIP_HOLD_MS)) {
-      return executeCustomButtonAction(b.longAction);
+    // Holding a button whose tap action is Sync Readwise asks push or pull, even in Auto mode.
+    const bool holdPromptsSync = !hasLong && b.shortAction == CrossPointSettings::BTN_SYNC_READWISE;
+    if ((hasLong || holdPromptsSync) && mappedInput.wasLongPressed(b.btn, ReaderUtils::SKIP_HOLD_MS)) {
+      return executeCustomButtonAction(hasLong ? b.longAction : b.shortAction, /*fromLongPress=*/true);
     }
 
     // While a customized button is held down, absorb the frame so
@@ -1603,7 +1611,7 @@ bool EpubReaderActivity::handleCustomButtons() {
   return false;
 }
 
-bool EpubReaderActivity::launchKOReaderSync() {
+bool EpubReaderActivity::launchKOReaderSync(const bool forcePrompt) {
   if (!epub) return false;
 
   RenderLock renderLock;
@@ -1642,7 +1650,7 @@ bool EpubReaderActivity::launchKOReaderSync() {
   epub.reset();
 
   activityManager.replaceActivity(std::make_unique<ReadwiseSyncActivity>(
-      renderer, mappedInput, savedEpubPath, savedTitle, savedAuthor, savedIsbn, localProgress));
+      renderer, mappedInput, savedEpubPath, savedTitle, savedAuthor, savedIsbn, localProgress, forcePrompt));
   return true;
 }
 
@@ -1746,16 +1754,20 @@ bool EpubReaderActivity::skipPages(int amount) {
   bleturner::acknowledgeLinkNote();
   if (amount > 0) {
     RenderLock lock;
+    flushReaderSession();
     nextPageNumber = 0;
     currentSpineIndex++;
     section.reset();
     return true;
   } else {
     if (section->currentPage > 0) {
+      RenderLock lock;
+      flushReaderSession();
       section->currentPage = 0;
       return true;
     } else if (currentSpineIndex > 0) {
       RenderLock lock;
+      flushReaderSession();
       nextPageNumber = 0;
       currentSpineIndex--;
       section.reset();
@@ -3101,6 +3113,7 @@ void EpubReaderActivity::renderOverlay() {
   } else {
     model.panelTitle = tr(STR_TOOL_MORE);
     model.itemCount = static_cast<int>(moreItems.size());
+    model.wantsLongPress = true;
     model.rowText = [this](int i) { return moreRowName(i); };
     model.rowValue = [this](int i) { return moreRowValue(i); };
     model.rowCheckboxContext = this;
@@ -3156,6 +3169,7 @@ void EpubReaderActivity::handleOverlayInput() {
     target = std::clamp(target, 0, spineCount - 1);
     if (target != currentSpineIndex) {
       RenderLock lock;
+      flushReaderSession();
       clearDeferredReposition();
       nextPageNumber = 0;
       currentSpineIndex = target;
@@ -3267,6 +3281,7 @@ void EpubReaderActivity::handleOverlayInput() {
       const auto item = epub->getTocItem(panelIndex);
       if (item.spineIndex != -1) {
         RenderLock lock;
+        flushReaderSession();
         clearDeferredReposition();
         currentSpineIndex = item.spineIndex;
         pendingAnchor = item.anchor;
@@ -3335,7 +3350,19 @@ void EpubReaderActivity::handleOverlayInput() {
       // previous page, lower half = next): swipes are unreliable on etched
       // glass, and a long contents list needs a fast way through.
       if (routed.x >= renderer.getScreenWidth() - 44) {
-        pageList(routed.y >= renderer.getScreenHeight() - (renderer.getScreenHeight() * 62) / 200 ? 1 : -1);
+        if (!routed.longPress) {
+          pageList(routed.y >= renderer.getScreenHeight() - (renderer.getScreenHeight() * 62) / 200 ? 1 : -1);
+        }
+        return;
+      }
+      if (routed.longPress) {
+        if (overlay == Overlay::More && routed.value >= 0 &&
+            routed.value < static_cast<int>(moreItems.size()) &&
+            moreItems[routed.value].action == EpubReaderMenuActivity::MenuAction::SYNC) {
+          panelIndex = routed.value;
+          panelCursorShown = false;
+          activateMoreRow(panelIndex, /*longPress=*/true);
+        }
         return;
       }
       panelIndex = routed.value;
@@ -3358,6 +3385,14 @@ void EpubReaderActivity::handleOverlayInput() {
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     dismissPanel();
+    return;
+  }
+
+  if (overlay == Overlay::More && panelCursorShown && panelIndex >= 0 &&
+      panelIndex < static_cast<int>(moreItems.size()) &&
+      moreItems[panelIndex].action == EpubReaderMenuActivity::MenuAction::SYNC &&
+      mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, ReaderUtils::SKIP_HOLD_MS)) {
+    activateMoreRow(panelIndex, /*longPress=*/true);
     return;
   }
 
@@ -3467,7 +3502,7 @@ std::string EpubReaderActivity::moreRowValue(int row) const {
   }
 }
 
-void EpubReaderActivity::activateMoreRow(int row) {
+void EpubReaderActivity::activateMoreRow(int row, const bool longPress) {
   using MA = EpubReaderMenuActivity::MenuAction;
   if (row < 0 || row >= static_cast<int>(moreItems.size())) return;
   {
@@ -3555,11 +3590,11 @@ void EpubReaderActivity::activateMoreRow(int row) {
     requestUpdate();
     return;
   }
-  onReaderMenuConfirm(action);
-  // Child screens re-render the reader on Pop; GO_HOME/DELETE_CACHE leave the
-  // reader entirely. In-place actions would otherwise leave the closed panel
+  onReaderMenuConfirm(action, longPress);
+  // Child screens re-render the reader on Pop; GO_HOME/DELETE_CACHE/SYNC leave
+  // the reader entirely. In-place actions would otherwise leave the closed panel
   // on screen.
-  if (action != MA::GO_HOME && action != MA::DELETE_CACHE) requestUpdate();
+  if (action != MA::GO_HOME && action != MA::DELETE_CACHE && action != MA::SYNC) requestUpdate();
 }
 
 void EpubReaderActivity::navigateToHref(const std::string& hrefStr, const bool savePosition) {
@@ -3595,6 +3630,7 @@ void EpubReaderActivity::navigateToHref(const std::string& hrefStr, const bool s
 
   {
     RenderLock lock;
+    flushReaderSession();
     clearDeferredReposition();
     pendingAnchor = std::move(anchor);
     currentSpineIndex = targetSpineIndex;
@@ -3659,6 +3695,7 @@ void EpubReaderActivity::restoreSavedPosition() {
 
   {
     RenderLock lock;
+    flushReaderSession();
     clearDeferredReposition();
     currentSpineIndex = pos.spineIndex;
     nextPageNumber = pos.pageNumber;
@@ -3670,6 +3707,12 @@ void EpubReaderActivity::restoreSavedPosition() {
 void EpubReaderActivity::prepareForSleep() {
   ReaderActivity::prepareForSleep();
   if (!epub || !READWISE_STORE.getSyncOnSleep() || !READWISE_STORE.hasToken()) return;
+  if (!hasPositionChangedSinceOpen()) return;
+  const int curBp = isAtEndOfBook()
+                        ? 10000
+                        : (section ? std::clamp(getProgressBasisPoints(), 0, 10000)
+                                   : std::clamp(lastRenderedProgressBp(), 0, 10000));
+  if (curBp == rwOpenedBp) return;
   // Sync On Sleep runs after this activity is gone, so hand over the position now.
   // ActivityManager already holds the render lock here; taking it again would deadlock.
   CrossPointPosition position = getCurrentPosition();
@@ -3677,8 +3720,7 @@ void EpubReaderActivity::prepareForSleep() {
     position = {epub->getSpineItemsCount() - 1, 1, 2};
     position.hasResolvedSpineIndex = true;
   }
-  const float progressFraction =
-      isAtEndOfBook() ? 1.0f : std::clamp(static_cast<float>(getProgressBasisPoints()) / 10000.0f, 0.0f, 1.0f);
+  const float progressFraction = static_cast<float>(curBp) / 10000.0f;
   readwise::noteSleepBook(epub->getPath(), position, progressFraction);
 }
 

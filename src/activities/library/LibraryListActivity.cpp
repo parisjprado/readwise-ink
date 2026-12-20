@@ -37,6 +37,7 @@
 #include "fontIds.h"
 #include "readwise/ReadwiseClient.h"
 #include "readwise/ReadwiseCredentialStore.h"
+#include "readwise/ReadwiseSyncEngine.h"
 #include "util/BookCacheUtils.h"
 
 namespace fui = freeink::ui;
@@ -105,6 +106,8 @@ LibraryListActivity::LibraryListActivity(GfxRenderer& renderer, MappedInputManag
 }
 
 void LibraryListActivity::onEnter() {
+  drmPopupUntilMs = 0;
+  drmPopupDrawn = false;
   // One lock across the base lifecycle AND the data phase: the base onEnter
   // schedules a paint, and the render task must not read the index or the
   // filter before they are in place. The rebuild also needs the lock: the
@@ -144,6 +147,8 @@ void LibraryListActivity::onEnter() {
 }
 
 void LibraryListActivity::onExit() {
+  drmPopupUntilMs = 0;
+  drmPopupDrawn = false;
   index.close();
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(false);
@@ -478,6 +483,16 @@ void LibraryListActivity::promptDeleteBookByPath(const std::string& path, const 
         LOG_DBG("LIB", "deleting %s", path.c_str());
         if (!removeBookFile(path)) LOG_ERR("LIB", "cannot delete %s", path.c_str());
         RECENT_BOOKS.removeByPath(path);  // saves on removal
+        bool cloudChanged = false;
+        for (auto& cb : cloudBooks) {
+          if (cb.localPath == path) {
+            cb.localPath.clear();
+            cloudChanged = true;
+          }
+        }
+        if (cloudChanged) {
+          readwise::saveCloudLibraryCache(cloudBooks);
+        }
         GUI.drawPopup(renderer, tr(STR_LIBRARY_REBUILDING));
         rebuildIndex();
       }
@@ -820,6 +835,28 @@ bool LibraryListActivity::rowTextFor(const int entry, std::string& title, std::s
 }
 
 bool LibraryListActivity::handleCustomInput() {
+  if (drmPopupUntilMs != 0) {
+    int tapX = 0;
+    int tapY = 0;
+    const bool expired = static_cast<long>(millis() - drmPopupUntilMs) >= 0;
+    const bool tapped = mappedInput.wasScreenTapped(tapX, tapY);
+    const bool buttonReleased = mappedInput.wasReleased(MappedInputManager::Button::Back) ||
+                                mappedInput.wasReleased(MappedInputManager::Button::Confirm) ||
+                                mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+                                mappedInput.wasReleased(MappedInputManager::Button::Down) ||
+                                mappedInput.wasReleased(MappedInputManager::Button::Left) ||
+                                mappedInput.wasReleased(MappedInputManager::Button::Right);
+    if (expired || tapped || buttonReleased) {
+      {
+        RenderLock lock(*this);
+        drmPopupUntilMs = 0;
+        drmPopupDrawn = false;
+      }
+      requestUpdate(true);
+    }
+    return true;
+  }
+
   if (optionPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return true;
 
   if (lockNextConfirmRelease && mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
@@ -975,10 +1012,11 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
         author += pct;
       }
       const bool downloaded = !cb.localPath.empty();
-      badge = downloaded ? tr(STR_READWISE_DOWNLOADED) : tr(STR_READWISE_CLOUD);
+      const bool drm = !downloaded && cb.drmProtected;
+      badge = downloaded ? tr(STR_READWISE_DOWNLOADED) : (drm ? tr(STR_READWISE_DRM) : tr(STR_READWISE_CLOUD));
       if (!author.empty()) item.subtitle = author.c_str();
       item.value = badge.c_str();
-      item.icon = listIconFor(UITheme::getFileIcon("book.epub"), 32);
+      item.icon = drm ? fui::bitmapFromIcon(icon_book_lock_32) : listIconFor(UITheme::getFileIcon("book.epub"), 32);
     } else if (groupsCollapsed) {
       const int bookEntry = groupStarts[entry];
       if (authorGrouped) {
@@ -1180,6 +1218,13 @@ void LibraryListActivity::drawHoldHelp() const {
 // included) whenever it is up, mirroring the FileBrowser pattern.
 void LibraryListActivity::render(RenderLock&& lock) {
   if (optionPopup.processRender(renderer, mappedInput)) return;
+  if (drmPopupUntilMs != 0) {
+    if (!drmPopupDrawn) {
+      drmPopupDrawn = true;
+      GUI.drawPopup(renderer, tr(STR_READWISE_DRM_UNAVAILABLE));
+    }
+    return;
+  }
   UiTabListActivity::render(std::move(lock));
 }
 
@@ -1294,9 +1339,28 @@ void LibraryListActivity::activateCloudBook(const int entry) {
   const size_t ci = query.empty() ? static_cast<size_t>(entry) : static_cast<size_t>(cloudFiltered[entry]);
   if (ci >= cloudBooks.size()) return;
 
-  const auto& cb = cloudBooks[ci];
-  if (!cb.localPath.empty() && Storage.exists(cb.localPath.c_str())) {
-    openBookByPath(cb.localPath);
+  auto& cb = cloudBooks[ci];
+  if (!cb.localPath.empty()) {
+    if (Storage.exists(cb.localPath.c_str())) {
+      openBookByPath(cb.localPath);
+      return;
+    }
+    {
+      RenderLock lock(*this);
+      cb.localPath.clear();
+    }
+    readwise::saveCloudLibraryCache(cloudBooks);
+  }
+
+  if (cb.drmProtected) {
+    {
+      RenderLock lock(*this);
+      app.clearTapFlash();
+      drmPopupUntilMs = millis() + 1400;
+      if (drmPopupUntilMs == 0) drmPopupUntilMs = 1;
+      drmPopupDrawn = false;
+    }
+    requestUpdate(true);
     return;
   }
 
@@ -1379,13 +1443,16 @@ void LibraryListActivity::downloadCloudBookAt(const size_t cloudIndex) {
       WiFi.mode(WIFI_OFF);
     }
     const float remoteProg = std::clamp(cloudBooks[cloudIndex].readingProgress, 0.0f, 0.999f);
+    float landedProg = 0.0f;  // a fresh download opens at the start unless the jump below succeeds
     if (remoteProg > 0.005f) {
 #if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
       RenderLock lock(*this);
       GfxRenderer::FrameBufferLoan loan(renderer);
 #endif
-      EpubReaderUtils::applyRemoteProgressRatio(destPath, remoteProg, /*buildIfMissing=*/true);
+      EpubReaderUtils::applyRemoteProgressRatio(destPath, remoteProg, /*buildIfMissing=*/true, &landedProg);
     }
+    // Record where both sides stand so the first sync after reading can tell who moved.
+    readwise::notePulledProgress(destPath, cloudBooks[cloudIndex].readingProgress, landedProg);
 #if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
     if (!BoardConfig::hasTouch()) {
       // Reclaim fragmented Wi-Fi/TLS heap before opening the new EPUB on 380 KB C3.
@@ -1397,6 +1464,10 @@ void LibraryListActivity::downloadCloudBookAt(const size_t cloudIndex) {
 #endif
     openBookByPath(destPath);
     return;
+  }
+
+  if (cloudBooks[cloudIndex].drmProtected) {
+    readwise::saveCloudLibraryCache(cloudBooks);
   }
 
   if (!index.open(library::libraryIndexPath())) {

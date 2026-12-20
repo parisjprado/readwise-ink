@@ -21,6 +21,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 This MIT license covers original CrossPoint code, except where a file states
-other terms. Third-party code, fonts, icons, and data keep their own licenses.
-The combined firmware executable uses GPLv3 because it includes wolfSSL.
+other terms. Readwise Ink additions and the combined firmware executable are
+licensed under the GNU General Public License v3.0 (GPL-3.0; see
+licenses/GPL-3.0.txt), including because the combined firmware links wolfSSL.
+Third-party code, fonts, icons, and data keep their own licenses.
 See licenses/README.md for notices, license texts, and source instructions.

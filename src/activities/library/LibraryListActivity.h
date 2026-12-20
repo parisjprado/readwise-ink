@@ -215,4 +215,6 @@ class LibraryListActivity final : public UiTabListActivity {
   bool cloudLoadedFromCache = false;
   bool cloudRefreshedThisVisit = false;
   std::string cloudStatusMessage;
+  unsigned long drmPopupUntilMs = 0;
+  bool drmPopupDrawn = false;
 };

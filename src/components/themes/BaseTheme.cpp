@@ -812,11 +812,28 @@ Rect BaseTheme::drawPopup(const GfxRenderer& renderer, const char* message) cons
   const EpdFontFamily::Style popupFontFamily = metrics.popupTextBold ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR;
   // Scale y position proportionally to screen height
   const int y = static_cast<int>(renderer.getScreenHeight() * metrics.popupTopOffsetRatio);
+  const Rect content = UITheme::getContentArea(renderer);
+  const int maxTextWidth = std::max(1, content.width - (marginX + frameThickness) * 2 - 8);
   const int textWidth = renderer.getTextWidth(UI_12_FONT_ID, message, popupFontFamily);
   const int textHeight = renderer.getLineHeight(UI_12_FONT_ID);
-  const int w = textWidth + marginX * 2;
-  const int h = textHeight + marginY * 2;
-  const int x = (renderer.getScreenWidth() - w) / 2;
+
+  std::vector<std::string> wrappedLines;
+  int boxTextWidth = textWidth;
+  int lineCount = 1;
+  if (textWidth > maxTextWidth) {
+    wrappedLines = renderer.wrappedText(UI_12_FONT_ID, message, maxTextWidth, 3, popupFontFamily);
+    if (!wrappedLines.empty()) {
+      boxTextWidth = 0;
+      for (const auto& line : wrappedLines) {
+        boxTextWidth = std::max(boxTextWidth, renderer.getTextWidth(UI_12_FONT_ID, line.c_str(), popupFontFamily));
+      }
+      lineCount = static_cast<int>(wrappedLines.size());
+    }
+  }
+
+  const int w = boxTextWidth + marginX * 2;
+  const int h = lineCount * textHeight + marginY * 2;
+  const int x = content.x + (content.width - w) / 2;
 
   const bool useRoundedPopup = metrics.popupCornerRadius > 0;
   if (useRoundedPopup) {
@@ -828,9 +845,18 @@ Rect BaseTheme::drawPopup(const GfxRenderer& renderer, const char* message) cons
     renderer.fillRect(x, y, w, h, false);
   }
 
-  const int textX = x + (w - textWidth) / 2;
   const int textY = y + marginY + metrics.popupTextBaselineOffsetY;
-  renderer.drawText(UI_12_FONT_ID, textX, textY, message, metrics.popupTextInverted, popupFontFamily);
+  if (!wrappedLines.empty()) {
+    for (int i = 0; i < lineCount; ++i) {
+      const char* line = wrappedLines[static_cast<size_t>(i)].c_str();
+      const int lineWidth = renderer.getTextWidth(UI_12_FONT_ID, line, popupFontFamily);
+      renderer.drawText(UI_12_FONT_ID, x + (w - lineWidth) / 2, textY + i * textHeight, line, metrics.popupTextInverted,
+                        popupFontFamily);
+    }
+  } else {
+    const int textX = x + (w - textWidth) / 2;
+    renderer.drawText(UI_12_FONT_ID, textX, textY, message, metrics.popupTextInverted, popupFontFamily);
+  }
   renderer.displayBuffer();
   return Rect{x, y, w, h};
 }

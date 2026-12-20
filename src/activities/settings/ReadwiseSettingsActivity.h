@@ -8,7 +8,7 @@
 // Readwise Login & Sync settings screen (replaces KOReader / CrossPoint Sync).
 class ReadwiseSettingsActivity final : public UiListActivity {
  public:
-  static constexpr int MAX_ITEMS = 8;
+  static constexpr int MAX_ITEMS = 9;
 
   ReadwiseSettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput);
 

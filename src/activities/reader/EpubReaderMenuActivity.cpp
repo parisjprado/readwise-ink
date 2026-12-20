@@ -20,7 +20,7 @@ EpubReaderMenuActivity::EpubReaderMenuActivity(GfxRenderer& renderer, MappedInpu
                                                const int bookProgressPercent, const uint8_t currentOrientation,
                                                const bool hasFootnotes, const bool hasBookmarks,
                                                const bool hasClippings, MenuAction& selectedAction)
-    : UiListActivity("EpubReaderMenu", renderer, mappedInput),
+    : UiListActivity("EpubReaderMenu", renderer, mappedInput, /*wantsTouchLongPress=*/true),
       selectedAction(selectedAction),
       title(title),
       pendingOrientation(currentOrientation),
@@ -122,8 +122,16 @@ bool EpubReaderMenuActivity::handleHomeGesture() {
   return true;
 }
 
-void EpubReaderMenuActivity::activateIndex(const int index) {
-  if (optionPopup.isActive()) return;
+void EpubReaderMenuActivity::activateIndex(const int index) { activateRow(index, false); }
+
+void EpubReaderMenuActivity::onRowLongPress(const int index) {
+  if (index >= 0 && index < static_cast<int>(menuItems.size()) && menuItems[index].action == MenuAction::SYNC) {
+    activateRow(index, /*longPress=*/true);
+  }
+}
+
+void EpubReaderMenuActivity::activateRow(const int index, const bool longPress) {
+  if (optionPopup.isActive() || index < 0 || index >= static_cast<int>(menuItems.size())) return;
   // The activated row leaves this screen (popup or finish); a lingering flash
   // would gray an unrelated element on the next render.
   app.clearTapFlash();
@@ -177,7 +185,7 @@ void EpubReaderMenuActivity::activateIndex(const int index) {
     return;
   }
 
-  setResult(MenuResult{static_cast<int>(selectedAction), pendingOrientation, selectedPageTurnOption});
+  setResult(MenuResult{static_cast<int>(selectedAction), pendingOrientation, selectedPageTurnOption, longPress});
   finish();
 }
 
@@ -188,6 +196,13 @@ bool EpubReaderMenuActivity::handleCustomInput() {
 bool EpubReaderMenuActivity::handleButtons() {
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     closeCancelled();
+    return true;
+  }
+
+  if (nav.selected >= 0 && nav.selected < static_cast<int>(menuItems.size()) &&
+      menuItems[nav.selected].action == MenuAction::SYNC &&
+      mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, ReaderUtils::SKIP_HOLD_MS)) {
+    activateRow(nav.selected, /*longPress=*/true);
     return true;
   }
 
@@ -241,7 +256,7 @@ void EpubReaderMenuActivity::buildScreen(UiScreen& screen) {
   props.items = menuRowItems;
   props.count = static_cast<uint16_t>(menuItems.size());
   props.action = ACTION_ROW;
-  props.inputMask = fui::InputTouch;  // physical buttons stay in loop()
+  props.inputMask = fui::InputTouch | fui::InputLongPress;  // physical buttons stay in loop()
   props.valueInset = 8;               // air between the value and the row edge
   // Label at the value's font size: both sides of the row read as one unit.
   // maxLines=2 also marks the style caller-owned (see textStyleUnset).

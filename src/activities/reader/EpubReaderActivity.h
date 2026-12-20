@@ -185,7 +185,7 @@ class EpubReaderActivity final : public ReaderActivity {
   void rememberCurrentContentOffset();
   bool saveProgress(int spineIndex, int currentPage, int pageCount);
   void jumpToPercent(int percent);
-  void onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction action);
+  void onReaderMenuConfirm(EpubReaderMenuActivity::MenuAction action, bool longPress = false);
   int currentTocIndex() const;
   // Live section position, or the values cached before a child screen
   // released the section.
@@ -214,7 +214,7 @@ class EpubReaderActivity final : public ReaderActivity {
   void buildMoreActions();
   std::string moreRowName(int row) const;
   std::string moreRowValue(int row) const;
-  void activateMoreRow(int row);
+  void activateMoreRow(int row, bool longPress = false);
   void openFootnoteSelect(bool reopenMenuOnCancel);
   void openDictionaryWordSelect();
   // Selection to restore when returning from a dictionary lookup.
@@ -225,9 +225,10 @@ class EpubReaderActivity final : public ReaderActivity {
   int clippingAtPoint(const Page& page, int x, int y) const;
   void openClippings();
   void applyProgressChange(const ProgressChangeResult& progress);
-  bool launchKOReaderSync();
+  // forcePrompt: always ask push or pull when positions differ (long-press entry points).
+  bool launchKOReaderSync(bool forcePrompt = false);
   bool handleCustomButtons();
-  bool executeCustomButtonAction(uint8_t action);
+  bool executeCustomButtonAction(uint8_t action, bool fromLongPress = false);
   std::string getBookIsbn() const override;
   unsigned long confirmLongPressThreshold() const;
   void toggleAutoPageTurn(uint8_t selectedPageTurnOption);

@@ -33,13 +33,14 @@ bool pointInRect(const int x, const int y, const Rect& r) {
 
 ReadwiseSyncActivity::ReadwiseSyncActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string epubPath,
                                            std::string title, std::string author, std::string isbn,
-                                           const float localProgress)
+                                           const float localProgress, const bool forcePrompt)
     : Activity("ReadwiseSync", renderer, mappedInput),
       epubPath(std::move(epubPath)),
       title(std::move(title)),
       author(std::move(author)),
       isbn(std::move(isbn)),
-      localProgress(std::clamp(localProgress, 0.0f, 1.0f)) {}
+      localProgress(std::clamp(localProgress, 0.0f, 1.0f)),
+      forcePrompt(forcePrompt) {}
 
 void ReadwiseSyncActivity::onEnter() {
   Activity::onEnter();
@@ -98,34 +99,109 @@ void ReadwiseSyncActivity::performSync() {
     RenderLock lock(*this);
     GfxRenderer::FrameBufferLoan loan(renderer);
 #endif
-    res = readwise::syncBook(epubPath, title, author, isbn, localProgress);
+    res = readwise::syncBook(epubPath, title, author, isbn, localProgress, forcePrompt);
   }
 
+  bool needWaitForChoose = false;
   {
     RenderLock lock(*this);
     syncResult = std::move(res);
     if (syncResult.status != readwise::SyncStatus::Success) {
       state = State::ERROR;
-      statusMessage = syncResult.message.empty() ? tr(STR_READWISE_SYNC_FAILED) : syncResult.message;
-    } else if (syncResult.remoteProgress >= 0.0f && syncResult.remoteProgress - localProgress >= 0.005f) {
-      // If Readwise Books has a meaningfully newer position (> 0.5% ahead), offer
-      // to jump to it so reading across phone/tablet and E-Ink stays seamless.
-      state = State::OFFER_JUMP;
-      selectedChoice = 0;
-    } else {
+      statusMessage = tr(STR_READWISE_SYNC_FAILED);
+    } else if (syncResult.progressOutcome == readwise::ProgressOutcome::Choose) {
+      state = State::CHOOSE;
+      // Default to the side that is further ahead; the user can switch.
+      selectedChoice = syncResult.remoteProgress > localProgress ? 0 : 1;
+      needWaitForChoose = true;
+    } else if (syncResult.progressOutcome != readwise::ProgressOutcome::Pull) {
       state = State::COMPLETE;
       statusMessage = tr(STR_READWISE_SYNCED);
       autoReturnAt = millis() + AUTO_RETURN_MS;
     }
   }
+  if (syncResult.status == readwise::SyncStatus::Success &&
+      syncResult.progressOutcome == readwise::ProgressOutcome::Pull) {
+    pullRemoteProgress();
+    return;
+  }
+  if (needWaitForChoose) {
+    requestUpdateAndWait();
+  } else {
+    requestUpdate(true);
+  }
+}
+
+void ReadwiseSyncActivity::pullRemoteProgress() {
+  {
+    RenderLock lock(*this);
+    state = State::SYNCING;
+    statusMessage = tr(STR_READWISE_SYNCING);
+  }
+  requestUpdateAndWait();
+
+  // No further network calls run for a pull: drop Wi-Fi STA DRAM (~40-50 KB on C3)
+  // before taking FrameBufferLoan and loading the EPUB cache. Keep wifiUsed = true
+  // so returnToReader() still performs its C3 silent restart.
+  if (wifiUsed && WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(false);
+    WiFi.mode(WIFI_OFF);
+  }
+
+  const float targetProgress = std::max(0.0f, syncResult.remoteProgress);
+  float landed = localProgress;
+  bool applied = false;
+  {
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+    RenderLock lock(*this);
+    GfxRenderer::FrameBufferLoan loan(renderer);
+#endif
+    applied = EpubReaderUtils::applyRemoteProgressRatio(epubPath, targetProgress, /*buildIfMissing=*/false, &landed);
+  }
+  {
+    RenderLock lock(*this);
+    if (applied) {
+      readwise::notePulledProgress(epubPath, targetProgress, landed);
+      char message[64];
+      snprintf(message, sizeof(message), tr(STR_READWISE_JUMPED_PCT),
+               static_cast<int>(std::round(targetProgress * 100.0f)));
+      state = State::COMPLETE;
+      statusMessage = message;
+      autoReturnAt = millis() + AUTO_RETURN_MS;
+    } else {
+      state = State::ERROR;
+      statusMessage = tr(STR_READWISE_SYNC_FAILED);
+    }
+  }
   requestUpdate(true);
 }
 
-void ReadwiseSyncActivity::applyRemoteProgressAndReturn() {
-  if (syncResult.remoteProgress >= 0.0f) {
-    EpubReaderUtils::applyRemoteProgressRatio(epubPath, syncResult.remoteProgress, /*buildIfMissing=*/false);
+void ReadwiseSyncActivity::pushLocalProgress() {
+  {
+    RenderLock lock(*this);
+    state = State::SYNCING;
+    statusMessage = tr(STR_READWISE_SYNCING);
   }
-  returnToReader();
+  requestUpdateAndWait();
+
+  bool pushed = false;
+  int extraSessions = 0;
+  {
+#if defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3
+    RenderLock lock(*this);
+    GfxRenderer::FrameBufferLoan loan(renderer);
+#endif
+    pushed = readwise::pushChosenProgress(epubPath, localProgress, syncResult.remoteBaseline, &extraSessions);
+  }
+
+  {
+    RenderLock lock(*this);
+    syncResult.sessionsUploaded += extraSessions;
+    state = pushed ? State::COMPLETE : State::ERROR;
+    statusMessage = pushed ? tr(STR_READWISE_SYNCED) : tr(STR_READWISE_SYNC_FAILED);
+    if (pushed) autoReturnAt = millis() + AUTO_RETURN_MS;
+  }
+  requestUpdate(true);
 }
 
 void ReadwiseSyncActivity::returnToReader() {
@@ -151,15 +227,15 @@ void ReadwiseSyncActivity::loop() {
     return;
   }
 
-  if (state == State::OFFER_JUMP) {
+  if (state == State::CHOOSE) {
     int tapX = 0, tapY = 0;
     if (mappedInput.wasScreenTapped(tapX, tapY)) {
       if (pointInRect(tapX, tapY, jumpBtnRect)) {
-        applyRemoteProgressAndReturn();
+        pullRemoteProgress();
         return;
       }
-      if (pointInRect(tapX, tapY, keepBtnRect)) {
-        returnToReader();
+      if (pointInRect(tapX, tapY, pushBtnRect)) {
+        pushLocalProgress();
         return;
       }
     }
@@ -171,9 +247,9 @@ void ReadwiseSyncActivity::loop() {
     }
     if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
       if (selectedChoice == 0) {
-        applyRemoteProgressAndReturn();
+        pullRemoteProgress();
       } else {
-        returnToReader();
+        pushLocalProgress();
       }
       return;
     }
@@ -203,15 +279,17 @@ void ReadwiseSyncActivity::render(RenderLock&&) {
   GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, tr(STR_READWISE_SYNC));
 
   const int centerY = content.y + content.height / 2 - 40;
-  if (state == State::OFFER_JUMP) {
+  if (state == State::CHOOSE) {
     char remoteLine[64];
     char localLine[64];
-    snprintf(remoteLine, sizeof(remoteLine), tr(STR_READWISE_REMOTE_PCT),
-             static_cast<int>(std::round(syncResult.remoteProgress * 100.0f)));
+    const int remotePct = syncResult.remoteProgress >= 0.0f
+                              ? static_cast<int>(std::round(syncResult.remoteProgress * 100.0f))
+                              : 0;
+    snprintf(remoteLine, sizeof(remoteLine), tr(STR_READWISE_REMOTE_PCT), remotePct);
     snprintf(localLine, sizeof(localLine), tr(STR_READWISE_LOCAL_PCT),
              static_cast<int>(std::round(localProgress * 100.0f)));
 
-    renderer.drawCenteredText(UI_12_FONT_ID, centerY - 30, tr(STR_PROGRESS_FOUND), true, EpdFontFamily::BOLD);
+    renderer.drawCenteredText(UI_12_FONT_ID, centerY - 30, tr(STR_READWISE_CHOOSE_POSITION), true, EpdFontFamily::BOLD);
     renderer.drawCenteredText(UI_10_FONT_ID, centerY + 6, remoteLine);
     renderer.drawCenteredText(SMALL_FONT_ID, centerY + 32, localLine);
 
@@ -227,17 +305,17 @@ void ReadwiseSyncActivity::render(RenderLock&&) {
                               EpdFontFamily::BOLD);
 
     const int btn2Y = btnY + btnH + 14;
-    keepBtnRect = Rect{btnX, btn2Y, btnW, btnH};
+    pushBtnRect = Rect{btnX, btn2Y, btnW, btnH};
     renderer.fillRect(btnX, btn2Y, btnW, btnH, selectedChoice == 1);
     renderer.drawRect(btnX, btn2Y, btnW, btnH, true);
-    renderer.drawCenteredText(UI_10_FONT_ID, btn2Y + 12, tr(STR_READWISE_KEEP_POS), selectedChoice != 1,
+    renderer.drawCenteredText(UI_10_FONT_ID, btn2Y + 12, tr(STR_READWISE_PUSH_POS), selectedChoice != 1,
                               EpdFontFamily::BOLD);
 
-    const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_SELECT), "", "");
+    const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_SELECT), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   } else {
     jumpBtnRect = Rect{0, 0, 0, 0};
-    keepBtnRect = Rect{0, 0, 0, 0};
+    pushBtnRect = Rect{0, 0, 0, 0};
     renderer.drawCenteredText(UI_12_FONT_ID, centerY, statusMessage.c_str(), true, EpdFontFamily::BOLD);
     if (state == State::COMPLETE && (syncResult.sessionsUploaded > 0 || syncResult.highlightsUploaded > 0)) {
       char details[80];

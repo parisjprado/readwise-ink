@@ -194,6 +194,8 @@ def check_fonts_cloud_and_settings() -> None:
     rse_cpp = (ROOT / "src/readwise/ReadwiseSyncEngine.cpp").read_text(encoding="utf-8")
     rsq_h = (ROOT / "src/readwise/ReadwiseSessionQueue.h").read_text(encoding="utf-8")
     rsq_cpp = (ROOT / "src/readwise/ReadwiseSessionQueue.cpp").read_text(encoding="utf-8")
+    rcm_h = (ROOT / "src/readwise/ReadwiseCatalogMatch.h").read_text(encoding="utf-8")
+    rcm_cpp = (ROOT / "src/readwise/ReadwiseCatalogMatch.cpp").read_text(encoding="utf-8")
     epub_cpp = (ROOT / "src/activities/reader/EpubReaderActivity.cpp").read_text(encoding="utf-8")
     lib_h = (ROOT / "src/activities/library/LibraryListActivity.h").read_text(encoding="utf-8")
     lib_cpp = (ROOT / "src/activities/library/LibraryListActivity.cpp").read_text(encoding="utf-8")
@@ -206,13 +208,82 @@ def check_fonts_cloud_and_settings() -> None:
     assert "renamePendingHighlightBook" in (ROOT / "src/network/WebDAVHandler.cpp").read_text(encoding="utf-8")
     assert "removePendingHighlightBooks" in (ROOT / "src/util/BookCacheUtils.cpp").read_text(encoding="utf-8")
     assert "ReadingShelf" in rsq_h and "stripLeadingArticle" in rsq_cpp
+    assert "CLOUD_CACHE_VERSION = 3" in rsq_cpp
+    assert "drmProtected" in rsq_h and '"drm"' in rsq_cpp
+    assert "struct BookMatchScratch" in rcm_h and "struct BooksV1Candidate" in rcm_h
+    assert "scoreBookMatch(" in rcm_h and "scoreBookMatch(" in rcm_cpp
+    assert "scoreBooksV1Entry(" in rcm_h and "scoreBooksV1Entry(" in rcm_cpp
+    is_cur_body = rsq_cpp.split("bool isCurrentlyReading(", 1)[1].split("}", 1)[0]
+    assert "readingProgress" not in is_cur_body, "isCurrentlyReading must not fall back to readingProgress"
     assert "sortCloudBooks" in rsq_cpp and "sortCloudBooks" in rc_cpp and "sortCloudBooks" in lib_cpp
+    assert "constexpr int BOOKS_PAGE_LIMIT = 25;" in rc_cpp
+    assert "/books?status=currently_reading&limit=" in rc_cpp
+    assert 'booksFilter["results"][0]["product"]["title"] = true;' in rc_cpp
+    assert 'booksFilter["results"][0]["product"]["author"] = true;' in rc_cpp
+    assert "scoreBooksV1Entry(" in rc_cpp and "BookMatchScratch" in rc_cpp
+    assert "cachedShelves" in rc_cpp and "hintBookIds" in rc_cpp
+    assert "b.shelf = old.shelf;" not in rc_cpp
     assert "STR_CLOUD_SECTION_READING" in lib_cpp
+    assert "STR_READWISE_DRM" in lib_cpp and "icon_book_lock_32" in lib_cpp
+    assert "cb.drmProtected" in lib_cpp
     assert "!isCloudTab() && !groupsCollapsed" in lib_h
     assert "!isCloudTab() && isRecentSort" in lib_cpp
     assert "EpubReaderUtils::applyRemoteProgressRatio" in lib_cpp
     assert "ensureBuffer" in rc_cpp and "cache && cap > 0" in rc_cpp
+    assert "withRawSourceUrl=true" in rc_cpp and "ReadwiseReaderListParser" in rc_cpp and "drmProtected" in rc_cpp
+    apply_v1_body = rc_cpp.split("auto applyV1Metadata =", 1)[1].split("auto runBooksV1Pass =", 1)[0]
+    assert "bookstore_ebook" not in apply_v1_body and "drmProtected" not in apply_v1_body
+    assert "drmPopupUntilMs" in lib_cpp and "STR_READWISE_DRM_UNAVAILABLE" in lib_cpp
     assert "STR_READWISE_DRM_UNAVAILABLE" in rc_cpp
+    en_yaml = (ROOT / "lib/I18n/translations/english.yaml").read_text(encoding="utf-8")
+    assert 'STR_READWISE_DRM: "DRM"' in en_yaml
+    assert 'STR_READWISE_DRM_UNAVAILABLE: "Book is DRM-protected"' in en_yaml
+
+    # Reading-position sync: check remote before session upload, push/pull policy, skip unread books on lock.
+    assert "uploadSessionsForBook" in rse_cpp and "uploadRemainingQueuedSessions" in rse_cpp
+    assert "updateReaderProgress" not in rse_cpp.split("bool uploadSessionsForBook(", 1)[1].split("bool uploadRemainingQueuedSessions(", 1)[0], (
+        "per-book session upload must not overwrite Reader progress"
+    )
+    assert "postPushRemoteBaseline(" in rse_cpp and "commitLocalBookPosition(" in rse_cpp
+    assert "dropPendingSessionsForBook(" in rse_cpp
+    assert "decideProgress(" in rse_cpp and "sleepBookHasProgress()" in rse_cpp
+    assert "getRemoteProgress(" in rse_cpp and "getRemoteProgress(" in rc_cpp
+    sleep_body = rse_cpp.split("SyncStatus syncOnSleep()", 1)[1].split("BookSyncResult syncBook(", 1)[0]
+    assert "ProgressAction::Pull" in sleep_body and "applyRemoteProgress" not in sleep_body, "lock sync must never pull"
+    sync_book_body = rse_cpp.split("BookSyncResult syncBook(", 1)[1].split("bool pushChosenProgress(", 1)[0]
+    assert sync_book_body.index("getRemoteProgress(") < sync_book_body.index("uploadSessionsForBook(")
+    assert "dropPendingSessionsForBook(" not in sync_book_body, "syncBook Pull must defer session drop until apply succeeds"
+    assert "remoteBaseline" in sync_book_body and "remoteProg >= 0.0f" in sync_book_body
+    assert "syncedLocalProgress" in rsq_h and "synced_local_progress" in rsq_cpp
+    assert "dropPendingSessionsForBook" in rsq_h and "dropPendingSessionsForBook" in rsq_cpp
+    assert "renamePendingSessionBook" in rsq_h and "renamePendingSessionBook" in rsq_cpp
+    rps_cpp = (ROOT / "src/readwise/ReadwiseProgressPolicy.cpp").read_text(encoding="utf-8")
+    assert "decideProgress" in rps_cpp and "PROGRESS_EPSILON" in (ROOT / "src/readwise/ReadwiseProgressPolicy.h").read_text(encoding="utf-8")
+    store_h = (ROOT / "src/readwise/ReadwiseCredentialStore.h").read_text(encoding="utf-8")
+    store_cpp = (ROOT / "src/readwise/ReadwiseCredentialStore.cpp").read_text(encoding="utf-8")
+    assert "PROGRESS_SYNC_AUTO = 0" in store_h and "progressSyncMode" in store_cpp
+    rs_cpp = (ROOT / "src/activities/settings/ReadwiseSettingsActivity.cpp").read_text(encoding="utf-8")
+    assert "STR_READWISE_PROGRESS_SYNC" in rs_cpp and "setProgressSyncMode" in rs_cpp
+    rsa_cpp = (ROOT / "src/activities/reader/ReadwiseSyncActivity.cpp").read_text(encoding="utf-8")
+    assert "STR_READWISE_PUSH_POS" in rsa_cpp and "pushChosenProgress" in rsa_cpp and "notePulledProgress" in rsa_cpp
+    pull_body = rsa_cpp.split("void ReadwiseSyncActivity::pullRemoteProgress()", 1)[1].split("void ReadwiseSyncActivity::pushLocalProgress()", 1)[0]
+    assert "WiFi.mode(WIFI_OFF)" in pull_body and "buildIfMissing=*/false" in pull_body
+    assert pull_body.index("WiFi.mode(WIFI_OFF)") < pull_body.index("applyRemoteProgressRatio(")
+    assert "tr(STR_READWISE_SYNC_FAILED)" in rsa_cpp and "syncResult.remoteBaseline" in rsa_cpp
+    assert "rwOpenedBp" in epub_cpp and "hasPositionChangedSinceOpen()" in epub_cpp
+    assert "launchKOReaderSync(/*forcePrompt=*/true)" in epub_cpp and "holdPromptsSync" in epub_cpp
+    assert "renamePendingSessionBook" in epub_cpp
+    assert "rwLastBp" in (ROOT / "src/activities/reader/ReaderActivity.cpp").read_text(encoding="utf-8")
+    assert "wantsLongPress" in (ROOT / "src/activities/reader/ReaderToolbarUi.cpp").read_text(encoding="utf-8")
+    assert "bool longPress = false;" in (ROOT / "src/activities/ActivityResult.h").read_text(encoding="utf-8")
+    assert "onRowLongPress" in (ROOT / "src/activities/reader/EpubReaderMenuActivity.cpp").read_text(encoding="utf-8")
+    assert "notePulledProgress(destPath" in lib_cpp
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "Progress Sync" in readme
+    eng_yaml = (ROOT / "lib/I18n/translations/english.yaml").read_text(encoding="utf-8")
+    for key in ("STR_READWISE_PUSH_POS", "STR_READWISE_CHOOSE_POSITION", "STR_READWISE_JUMPED_PCT",
+                "STR_READWISE_PROGRESS_SYNC", "STR_READWISE_PROGRESS_AUTO", "STR_READWISE_PROGRESS_MANUAL"):
+        assert key + ":" in eng_yaml, key
 
 
 if __name__ == "__main__":

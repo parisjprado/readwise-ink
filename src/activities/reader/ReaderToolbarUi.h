@@ -36,6 +36,7 @@ class ReaderToolbarUi : public UiAppHost {
     const char* panelTitle = nullptr;
     int itemCount = 0;
     int selectedIndex = -1;  // row the buttons' cursor sits on; -1 = none shown
+    bool wantsLongPress = false;
     std::function<std::string(int)> rowText;
     std::function<std::string(int)> rowValue;
     void (*rowCheckbox)(void* ctx, int index, freeink::ui::ListItem& item) = nullptr;
@@ -52,7 +53,8 @@ class ReaderToolbarUi : public UiAppHost {
     int value = 0;        // Tool: tool index; Row: row index
     int permille = -1;    // Scrub: 0..1000 along the track
     bool routed = false;  // the gate was open and a touch frame was routed
-    int x = 0;            // touch position of the routed frame (logical px)
+    bool longPress = false;
+    int x = 0;  // touch position of the routed frame (logical px)
     int y = 0;
   };
 

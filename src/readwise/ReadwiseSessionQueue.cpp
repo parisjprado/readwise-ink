@@ -22,6 +22,7 @@ constexpr char QUEUE_PATH[] = "/.crosspoint/readwise_sessions_queue.jsonl";
 constexpr char QUEUE_TMP_PATH[] = "/.crosspoint/readwise_sessions_queue.tmp";
 constexpr char ACTIVE_CHECKPOINT_PATH[] = "/.crosspoint/readwise_active_session.json";
 constexpr char CLOUD_CACHE_PATH[] = "/.crosspoint/readwise_library.json";
+constexpr int CLOUD_CACHE_VERSION = 3;
 constexpr char PENDING_HIGHLIGHTS_PATH[] = "/.crosspoint/readwise_pending_highlights.txt";
 constexpr char PENDING_HIGHLIGHTS_TMP[] = "/.crosspoint/readwise_pending_highlights.tmp";
 
@@ -126,6 +127,7 @@ bool loadBookSidecar(const std::string& bookPath, BookSidecar& out) {
   out.isbn = doc["isbn"] | "";
   out.wordCount = doc["word_count"] | static_cast<int32_t>(0);
   out.remoteProgress = doc["remote_progress"] | -1.0f;
+  out.syncedLocalProgress = doc["synced_local_progress"] | -1.0f;
   out.lastSyncedAt = doc["last_synced_at"] | static_cast<int64_t>(0);
   return true;
 }
@@ -140,6 +142,7 @@ bool saveBookSidecar(const std::string& bookPath, const BookSidecar& sidecar) {
   doc["isbn"] = sidecar.isbn;
   doc["word_count"] = sidecar.wordCount;
   doc["remote_progress"] = sidecar.remoteProgress;
+  doc["synced_local_progress"] = sidecar.syncedLocalProgress;
   doc["last_synced_at"] = sidecar.lastSyncedAt;
   return PersistableStoreBase::writeDocToFile(sidecarPathForBook(bookPath).c_str(), doc);
 }
@@ -167,7 +170,7 @@ bool recoverActiveSessionCheckpoint() {
   QueuedSession session;
   const bool valid = sessionFromJson(doc, session);
   clearActiveSessionCheckpoint();
-  if (!valid || (session.activeSeconds < 5 && session.endProgressBp == session.startProgressBp)) {
+  if (!valid || session.endProgressBp <= session.startProgressBp) {
     return false;
   }
   LOG_INF("RWS", "Recovered interrupted reading session (%lu s) for %s",
@@ -307,6 +310,112 @@ bool markSessionsUploaded(const std::vector<size_t>& acceptedIndices) {
   return Storage.replaceFile(QUEUE_TMP_PATH, QUEUE_PATH);
 }
 
+bool dropPendingSessionsForBook(const std::string& bookPath) {
+  if (!Storage.exists(QUEUE_PATH)) return true;
+
+  HalFile in = Storage.open(QUEUE_PATH);
+  if (!in) return false;
+
+  const auto lineBuf = makeUniqueNoThrow<char[]>(MAX_QUEUE_LINE + 1);
+  if (!lineBuf) {
+    in.close();
+    return false;
+  }
+
+  HalFile outFile;
+  if (!Storage.openFileForWrite("RWS", QUEUE_TMP_PATH, outFile)) {
+    in.close();
+    return false;
+  }
+
+  size_t offset = 0;
+  size_t kept = 0;
+  bool writeOk = true;
+  while (readLine(in, offset, lineBuf.get(), MAX_QUEUE_LINE + 1)) {
+    if (lineBuf[0] == '\0') continue;
+    JsonDocument doc;
+    QueuedSession probe;
+    if (deserializeJson(doc, lineBuf.get()) || !sessionFromJson(doc, probe)) continue;
+
+    if ((!bookPath.empty() && probe.bookPath == bookPath) || probe.endProgressBp <= probe.startProgressBp) {
+      continue;
+    }
+    const size_t len = strlen(lineBuf.get());
+    if (outFile.write(lineBuf.get(), len) != len || outFile.write("\n", 1) != 1) {
+      writeOk = false;
+      break;
+    }
+    ++kept;
+  }
+  in.close();
+  outFile.close();
+
+  if (!writeOk) {
+    Storage.remove(QUEUE_TMP_PATH);
+    return false;
+  }
+  if (kept == 0) {
+    Storage.remove(QUEUE_TMP_PATH);
+    Storage.remove(QUEUE_PATH);
+    return true;
+  }
+  return Storage.replaceFile(QUEUE_TMP_PATH, QUEUE_PATH);
+}
+
+void renamePendingSessionBook(const std::string& fromPath, const std::string& toPath) {
+  if (fromPath.empty() || toPath.empty() || fromPath == toPath || !Storage.exists(QUEUE_PATH)) return;
+
+  HalFile in = Storage.open(QUEUE_PATH);
+  if (!in) return;
+
+  const auto lineBuf = makeUniqueNoThrow<char[]>(MAX_QUEUE_LINE + 1);
+  if (!lineBuf) {
+    in.close();
+    return;
+  }
+
+  HalFile outFile;
+  if (!Storage.openFileForWrite("RWS", QUEUE_TMP_PATH, outFile)) {
+    in.close();
+    return;
+  }
+
+  size_t offset = 0;
+  bool changed = false;
+  bool writeOk = true;
+  while (readLine(in, offset, lineBuf.get(), MAX_QUEUE_LINE + 1)) {
+    if (lineBuf[0] == '\0') continue;
+    JsonDocument doc;
+    QueuedSession entry;
+    if (deserializeJson(doc, lineBuf.get()) || !sessionFromJson(doc, entry)) continue;
+
+    if (entry.bookPath == fromPath) {
+      entry.bookPath = toPath;
+      if (entry.bookPath.size() > 240) entry.bookPath.resize(240);
+      sessionToJson(entry, doc);
+      const size_t len = serializeJson(doc, lineBuf.get(), MAX_QUEUE_LINE);
+      if (len == 0 || len >= MAX_QUEUE_LINE) {
+        writeOk = false;
+        break;
+      }
+      changed = true;
+    }
+    const size_t len = strlen(lineBuf.get());
+    if (outFile.write(lineBuf.get(), len) != len || outFile.write("\n", 1) != 1) {
+      writeOk = false;
+      break;
+    }
+  }
+  in.close();
+  outFile.close();
+
+  if (!writeOk || !changed) {
+    Storage.remove(QUEUE_TMP_PATH);
+    return;
+  }
+  Storage.replaceFile(QUEUE_TMP_PATH, QUEUE_PATH);
+}
+
 bool loadCloudLibraryCache(std::vector<CloudBook>& out) {
   out.clear();
   if (!Storage.exists(CLOUD_CACHE_PATH)) return false;
@@ -325,6 +434,7 @@ bool loadCloudLibraryCache(std::vector<CloudBook>& out) {
     if (lineBuf[0] == '\0') continue;
     JsonDocument doc;
     if (deserializeJson(doc, lineBuf.get())) continue;
+    if ((doc["v"] | 0) < CLOUD_CACHE_VERSION) continue;
     CloudBook b;
     b.readerDocId = doc["doc_id"] | "";
     b.bookId = doc["book_id"] | static_cast<int64_t>(0);
@@ -333,12 +443,16 @@ bool loadCloudLibraryCache(std::vector<CloudBook>& out) {
     b.readingProgress = doc["progress"] | 0.0f;
     b.wordCount = doc["words"] | static_cast<int32_t>(0);
     b.localPath = doc["local_path"] | "";
+    b.drmProtected = doc["drm"] | false;
     const int rawShelf = doc["shelf"] | 0;
     if (rawShelf >= static_cast<int>(ReadingShelf::Unknown) && rawShelf <= static_cast<int>(ReadingShelf::Library)) {
       b.shelf = static_cast<ReadingShelf>(rawShelf);
     }
     if (!b.localPath.empty() && !Storage.exists(b.localPath.c_str())) {
       b.localPath.clear();
+    }
+    if (!b.localPath.empty()) {
+      b.drmProtected = false;
     }
     if (!b.title.empty() && !b.readerDocId.empty()) {
       out.push_back(std::move(b));
@@ -364,6 +478,7 @@ bool saveCloudLibraryCache(const std::vector<CloudBook>& books) {
   bool writeOk = true;
   for (const auto& b : books) {
     JsonDocument doc;
+    doc["v"] = CLOUD_CACHE_VERSION;
     doc["doc_id"] = b.readerDocId;
     doc["book_id"] = b.bookId;
     doc["title"] = b.title.size() > 160 ? b.title.substr(0, 160) : b.title;
@@ -371,6 +486,9 @@ bool saveCloudLibraryCache(const std::vector<CloudBook>& books) {
     doc["progress"] = b.readingProgress;
     doc["words"] = b.wordCount;
     doc["local_path"] = b.localPath;
+    if (b.drmProtected && b.localPath.empty()) {
+      doc["drm"] = true;
+    }
     if (b.shelf != ReadingShelf::Unknown) {
       doc["shelf"] = static_cast<uint8_t>(b.shelf);
     }
@@ -390,11 +508,7 @@ bool saveCloudLibraryCache(const std::vector<CloudBook>& books) {
   return Storage.replaceFile(CLOUD_CACHE_TMP, CLOUD_CACHE_PATH);
 }
 
-bool isCurrentlyReading(const CloudBook& book) {
-  if (book.shelf == ReadingShelf::CurrentlyReading) return true;
-  if (book.shelf == ReadingShelf::Library) return false;
-  return book.readingProgress > 0.005f && book.readingProgress < 0.995f;
-}
+bool isCurrentlyReading(const CloudBook& book) { return book.shelf == ReadingShelf::CurrentlyReading; }
 
 namespace {
 bool isAsciiSpace(const char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
