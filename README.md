@@ -9,7 +9,7 @@ An **unofficial** open-source e-reader firmware for ESP32-based e-ink devices wi
 - **DRM-free uploads only**: Readwise Ink can **only** download, read, and sync **DRM-free EPUBs that you upload manually** to Readwise Books and/or Readwise Reader. It **cannot** download or read DRM-protected books purchased from the Readwise Books store (store/DRM titles are clearly labeled **DRM** with a locked-book icon in the Cloud library).
 - **Tested hardware**: So far, this firmware has **only been tested on the Xteink X3**. Testing on the **Xteink X4 Pro** is planned soon. All other CrossPoint-supported boards are currently **untested** — flash and use at your own risk.
 
-## Features
+## Features that differentiate Readwise Ink from Crosspoint and other forks
 
 - **Readwise Login (`Settings → Connectivity → Readwise Login`)**:
   - **Manual Token Entry**: Type your personal Readwise access token directly on the device.
@@ -29,7 +29,7 @@ An **unofficial** open-source e-reader firmware for ESP32-based e-ink devices wi
 - **Full Short & Long Press Button Customization (`Settings → Controls → Advanced Actions`)**:
   - Customize short-press and long-press actions for every physical button (defaults to **Power Short Press = Sleep / Lock**).
 - **Readwise R Branding**:
-  - Features the Readwise R emblem across boot, sleep, and web transfer screens (black in light mode, white on black in dark mode).
+  - Features the Readwise branding in place of Crosspoint's for uniformity and polish. This does not mean Readwise Ink is an official Readwise product. It's just a design choice on my part.
 
 ## Requirements
 
@@ -110,7 +110,7 @@ ctest --test-dir build-tests --output-on-failure
 Readwise Ink would not exist without the work and inspiration of several great projects and teams:
 
 - **The [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) team and community** for creating and maintaining the open-source CrossPoint firmware, the FreeInk SDK, and the web flasher at [crosspointreader.com](https://crosspointreader.com) that this project is built directly on top of.
-- **The [BookFusion](https://www.bookfusion.com/) team** for **BookFusion Ink**, which directly inspired the minimal lockscreen sync indicator, two-way push/pull progress sync workflow, and overall e-ink UX polish.
+- **The [BookFusion](https://www.bookfusion.com/) team** for **BookFusion Ink**, which directly inspired the minimal two-way push/pull progress sync workflow and overall e-ink UX polish. BookFusion Ink also provided a good reference point for implementation and workflow.
 - **The [Readwise](https://readwise.io/) team** for building Readwise Books and Readwise Reader and for publishing the [Readwise Books API](https://readwise.io/books_api) and [Readwise Reader API](https://readwise.io/reader_api) that make native e-reader integration possible.
 
 *This is an unofficial community/hobby firmware and is not affiliated with or endorsed by Readwise, CrossPoint, BookFusion, or Xteink.*
