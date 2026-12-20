@@ -1,8 +1,9 @@
 # Firmware licenses
 
-CrossPoint's original code uses the MIT license in the root `LICENSE` file.
+Readwise Ink additions and the combined firmware executable use the GNU General Public License v3.0 (`licenses/GPL-3.0.txt`).
+Original CrossPoint Reader code uses the MIT license in the root `LICENSE` file.
 Third-party code and assets keep their own licenses.
-The combined firmware executable uses GPLv3 because it includes wolfSSL.
+The combined firmware executable also uses GPLv3 because it includes wolfSSL.
 
 The release `LICENSE` file includes the full license texts and third-party notices.
 Short references in the source point to the notices in this directory.
@@ -12,7 +13,7 @@ These notices do not change the original licenses or grant extra permissions.
 
 Corresponding Source means the source and scripts needed to rebuild the firmware.
 GitHub provides a source archive for each release tag.
-That archive contains CrossPoint's code and patches, but it omits submodule contents and downloaded libraries.
+That archive contains Readwise Ink and CrossPoint code and patches, but it omits submodule contents and downloaded libraries.
 
 The release `LICENSE` identifies the source revision and the SDK revision.
 It also lists the source packages for the libraries that PlatformIO downloads.
@@ -20,7 +21,7 @@ Keep these sources and this license file available with the firmware downloads.
 
 To build the same source revision:
 
-1. Clone the repository with `git clone --recursive https://github.com/crosspoint-reader/crosspoint-reader.git`.
+1. Clone the repository with `git clone --recursive https://github.com/parisjprado/readwise-ink.git`.
 2. Select the release tag with `git checkout <release-tag>`.
 3. Download the matching SDK with `git submodule update --init --recursive`.
 4. Follow `docs/contributing/getting-started.md` for the build tools.

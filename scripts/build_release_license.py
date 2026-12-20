@@ -61,10 +61,11 @@ def build_license(environment: str, repository: str, packages_dir: Path) -> str:
         raise ValueError("The SDK checkout differs from the recorded source revision.")
     source_url = f"https://github.com/{repository}"
     text = (
-        "CrossPoint Reader firmware licenses\n\n"
+        "Readwise Ink firmware licenses\n\n"
+        "Readwise Ink additions and the combined firmware executable are licensed under GPLv3.\n"
         "Original CrossPoint code uses MIT, except where a file states other terms.\n"
         "Third-party code and assets keep their own licenses.\n"
-        "The combined firmware executable uses GPLv3 because it includes wolfSSL.\n\n"
+        "The combined firmware executable also requires GPLv3 because it includes wolfSSL.\n\n"
         f"Firmware source revision: {revision}\n"
         f"Notice collection environment: {environment}\n"
         f"Source archive: {source_url}/archive/{revision}.tar.gz\n"
@@ -75,7 +76,7 @@ def build_license(environment: str, repository: str, packages_dir: Path) -> str:
         "Use the SDK revision and library source packages listed in this file.\n"
         "platformio.ini selects the platform, flags, and dependency patch scripts.\n"
     )
-    text += section("CrossPoint MIT license", (PROJECT_DIR / "LICENSE").read_text())
+    text += section("Readwise Ink / CrossPoint LICENSE", (PROJECT_DIR / "LICENSE").read_text())
     for path in sorted((PROJECT_DIR / "licenses").iterdir()):
         if path.is_file():
             text += section(f"licenses/{path.name}", path.read_text(encoding="utf-8"))
@@ -172,7 +173,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--repository",
-        default=os.environ.get("GITHUB_REPOSITORY", "crosspoint-reader/crosspoint-reader"),
+        default=os.environ.get("GITHUB_REPOSITORY", "parisjprado/readwise-ink"),
     )
     args = parser.parse_args()
     text = build_license(args.env, args.repository, args.packages_dir)

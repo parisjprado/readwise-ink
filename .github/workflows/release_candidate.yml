@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_name:
-        description: 'Release name for filenames, e.g. 2.1.0rc (1–200 letters, digits, dots, underscores, or hyphens)'
+        description: 'Release name for filenames, e.g. 1.0.0rc (1–200 letters, digits, dots, underscores, or hyphens)'
         required: true
         type: string
 
