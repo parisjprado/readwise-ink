@@ -8,6 +8,10 @@
 #include <TrustedTime.h>
 #include <WiFi.h>
 
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+
 #include "MappedInputManager.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "components/UITheme.h"
@@ -265,50 +269,108 @@ void ReadwiseQrLoginActivity::loop() {
 }
 
 void ReadwiseQrLoginActivity::render(RenderLock&&) {
-  const auto& metrics = UITheme::getInstance().getMetrics();
-  const int pageWidth = renderer.getScreenWidth();
-  const Rect content = UITheme::getContentArea(renderer);
+  const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
+  const Rect headerRect = UITheme::getInstance().getHeaderRect(renderer, true, false);
 
   renderer.clearScreen();
-  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, tr(STR_READWISE_QR_LOGIN));
+  GUI.drawHeader(renderer, headerRect, tr(STR_READWISE_QR_LOGIN));
+
+  const int bodyTop = std::max(safe.y, headerRect.y + headerRect.height);
+  const int bodyBottom = safe.y + safe.height;
+  constexpr int kSideMargin = 16;
+  const Rect body{safe.x + kSideMargin, bodyTop, std::max(1, safe.width - kSideMargin * 2),
+                  std::max(1, bodyBottom - bodyTop)};
 
   if (state == State::SERVING) {
-    int y = content.y + metrics.verticalSpacing;
-    int headerLinesH = 0;
+    std::string wifiText;
+    const int wifiFont = isApMode ? UI_10_FONT_ID : SMALL_FONT_ID;
+    const auto wifiStyle = isApMode ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR;
+    const int wifiLineH = renderer.getLineHeight(wifiFont);
+    constexpr int gapWifiToQr = 12;
     if (!networkLabel.empty()) {
-      char wifiLine[96];
-      snprintf(wifiLine, sizeof(wifiLine), tr(STR_READWISE_WIFI_PREFIX), networkLabel.c_str());
-      const int fontId = isApMode ? UI_10_FONT_ID : SMALL_FONT_ID;
-      renderer.drawCenteredText(fontId, y, wifiLine, true, isApMode ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
-      headerLinesH = renderer.getLineHeight(fontId) + 10;
-      y += headerLinesH;
+      char wifiRaw[96];
+      snprintf(wifiRaw, sizeof(wifiRaw), tr(STR_READWISE_WIFI_PREFIX), networkLabel.c_str());
+      wifiText = renderer.truncatedText(wifiFont, wifiRaw, body.width, wifiStyle);
     }
 
-    const int footerLinesH = renderer.getLineHeight(UI_10_FONT_ID) + 8 +
-                             (isApMode ? 0 : (renderer.getLineHeight(SMALL_FONT_ID) + 8)) +
-                             renderer.getLineHeight(SMALL_FONT_ID) + 16;
-    const int availH = std::max(96, (content.y + content.height) - y - footerLinesH);
-    const int qrSize = std::min({QR_SIZE, availH, content.width - 32});
-    const int qrX = content.x + (content.width - qrSize) / 2;
-    QrUtils::drawQrCode(renderer, Rect{qrX, y, qrSize, qrSize}, serverUrl);
-    y += qrSize + 12;
+    constexpr int gapQrToUrl = 14;
+    const std::string urlText = renderer.truncatedText(UI_10_FONT_ID, serverUrl.c_str(), body.width, EpdFontFamily::BOLD);
+    const int urlLineH = renderer.getLineHeight(UI_10_FONT_ID);
 
-    renderer.drawCenteredText(UI_10_FONT_ID, y, serverUrl.c_str(), true, EpdFontFamily::BOLD);
-    y += renderer.getLineHeight(UI_10_FONT_ID) + 6;
-
+    std::string mdnsText;
+    constexpr int gapUrlToMdns = 6;
+    const int smallLineH = renderer.getLineHeight(SMALL_FONT_ID);
     if (!isApMode) {
-      char mdnsLine[64];
-      snprintf(mdnsLine, sizeof(mdnsLine), "%s%s.local/", tr(STR_OR_HTTP_PREFIX), MDNS_HOST);
-      renderer.drawCenteredText(SMALL_FONT_ID, y, mdnsLine);
-      y += renderer.getLineHeight(SMALL_FONT_ID) + 8;
+      char mdnsRaw[64];
+      snprintf(mdnsRaw, sizeof(mdnsRaw), "%s%s.local/", tr(STR_OR_HTTP_PREFIX), MDNS_HOST);
+      mdnsText = renderer.truncatedText(SMALL_FONT_ID, mdnsRaw, body.width);
     }
 
-    renderer.drawCenteredText(SMALL_FONT_ID, y, statusText.c_str());
+    constexpr int gapToHint = 10;
+    const auto hintLines = statusText.empty() ? std::vector<std::string>{}
+                                              : renderer.wrappedText(SMALL_FONT_ID, statusText.c_str(), body.width, 2);
+    const int hintH = static_cast<int>(hintLines.size()) * smallLineH;
+
+    const int textAndGapsH = (wifiText.empty() ? 0 : wifiLineH + gapWifiToQr) + gapQrToUrl + urlLineH +
+                             (mdnsText.empty() ? 0 : gapUrlToMdns + smallLineH) +
+                             (hintH > 0 ? gapToHint + hintH : 0);
+
+    // Center the QR code and surrounding labels as one block inside the area
+    // between header bottom and button hints, shrinking the QR on short screens.
+    constexpr int kMinEdgePad = 8;
+    const int maxQrH = std::max(96, body.height - textAndGapsH - 2 * kMinEdgePad);
+    const int qrSize = std::min({QR_SIZE, maxQrH, std::max(96, body.width - 16)});
+    const int totalH = qrSize + textAndGapsH;
+    int y = body.y + std::max(0, (body.height - totalH) / 2);
+
+    if (!wifiText.empty()) {
+      UITheme::drawCenteredText(renderer, body, wifiFont, y, wifiText.c_str(), true, wifiStyle);
+      y += wifiLineH + gapWifiToQr;
+    }
+
+    const int qrX = body.x + (body.width - qrSize) / 2;
+    QrUtils::drawQrCode(renderer, Rect{qrX, y, qrSize, qrSize}, serverUrl);
+    y += qrSize + gapQrToUrl;
+
+    UITheme::drawCenteredText(renderer, body, UI_10_FONT_ID, y, urlText.c_str(), true, EpdFontFamily::BOLD);
+    y += urlLineH;
+
+    if (!mdnsText.empty()) {
+      y += gapUrlToMdns;
+      UITheme::drawCenteredText(renderer, body, SMALL_FONT_ID, y, mdnsText.c_str());
+      y += smallLineH;
+    }
+
+    if (!hintLines.empty()) {
+      y += gapToHint;
+      for (const auto& line : hintLines) {
+        UITheme::drawCenteredText(renderer, body, SMALL_FONT_ID, y, line.c_str());
+        y += smallLineH;
+      }
+    }
   } else {
-    const int centerY = content.y + content.height / 2 - 20;
-    renderer.drawCenteredText(UI_12_FONT_ID, centerY, statusText.c_str(), true, EpdFontFamily::BOLD);
-    if (state == State::ERROR) {
-      renderer.drawCenteredText(SMALL_FONT_ID, centerY + 34, tr(STR_PRESS_BACK_RETURN));
+    const auto statusLines = statusText.empty()
+                                 ? std::vector<std::string>{}
+                                 : renderer.wrappedText(UI_12_FONT_ID, statusText.c_str(), body.width, 3,
+                                                        EpdFontFamily::BOLD);
+    const auto errorLines = state == State::ERROR
+                                ? renderer.wrappedText(SMALL_FONT_ID, tr(STR_PRESS_BACK_RETURN), body.width, 2)
+                                : std::vector<std::string>{};
+    const int h12 = renderer.getLineHeight(UI_12_FONT_ID);
+    const int hSmall = renderer.getLineHeight(SMALL_FONT_ID);
+    const int totalStatusH = static_cast<int>(statusLines.size()) * h12 +
+                             (errorLines.empty() ? 0 : 12 + static_cast<int>(errorLines.size()) * hSmall);
+    int y = body.y + std::max(0, (body.height - totalStatusH) / 2);
+    for (const auto& line : statusLines) {
+      UITheme::drawCenteredText(renderer, body, UI_12_FONT_ID, y, line.c_str(), true, EpdFontFamily::BOLD);
+      y += h12;
+    }
+    if (!errorLines.empty()) {
+      y += 12;
+      for (const auto& line : errorLines) {
+        UITheme::drawCenteredText(renderer, body, SMALL_FONT_ID, y, line.c_str());
+        y += hSmall;
+      }
     }
   }
 

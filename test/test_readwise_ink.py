@@ -285,6 +285,11 @@ def check_fonts_cloud_and_settings() -> None:
                 "STR_READWISE_PROGRESS_SYNC", "STR_READWISE_PROGRESS_AUTO", "STR_READWISE_PROGRESS_MANUAL"):
         assert key + ":" in eng_yaml, key
 
+    # QR login layout clears header bar and centers inside screen safe area.
+    qr_cpp = (ROOT / "src/activities/settings/ReadwiseQrLoginActivity.cpp").read_text(encoding="utf-8")
+    assert "getScreenSafeArea" in qr_cpp and "getHeaderRect" in qr_cpp
+    assert "content.y + metrics.verticalSpacing" not in qr_cpp
+
 
 if __name__ == "__main__":
     check_settings_defaults()
