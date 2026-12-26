@@ -7,7 +7,7 @@ An **unofficial** open-source e-reader firmware for ESP32-based e-ink devices wi
 ## Important Limitations & Device Status
 
 - **DRM-free uploads only**: Readwise Ink can **only** download, read, and sync **DRM-free EPUBs that you upload manually** to Readwise Books and/or Readwise Reader. It **cannot** download or read DRM-protected books purchased from the Readwise Books store (store/DRM titles are clearly labeled **DRM** with a locked-book icon in the Cloud library).
-- **Tested hardware**: So far, this firmware has **only been tested on the Xteink X3**. Testing on the **Xteink X4 Pro** is planned soon. All other CrossPoint-supported boards are currently **untested** — flash and use at your own risk.
+- **Tested hardware**: So far, this firmware has **only been tested on the Xteink X3 and X4 Pro**. All other CrossPoint-supported boards are currently **untested** — flash and use at your own risk.
 
 ## Features that differentiate Readwise Ink from Crosspoint and other forks
 
@@ -33,7 +33,7 @@ An **unofficial** open-source e-reader firmware for ESP32-based e-ink devices wi
 
 ## Requirements
 
-- A supported ESP32 e-ink reader (**tested on Xteink X3**; Xteink X4 Pro testing planned; all other CrossPoint boards untested)
+- A supported ESP32 e-ink reader (**tested on Xteink X3 and X4 Pro**; all other CrossPoint boards untested)
 - A **Readwise Books / Reader** account and personal access token from [readwise.io/access_token](https://readwise.io/access_token)
 - **DRM-free EPUB** files uploaded manually to Readwise Books and/or Readwise Reader
 
@@ -53,7 +53,7 @@ Connect your e-reader over USB, open [crosspointreader.com](https://crosspointre
 # Xteink X3 / X4 (ESP32-C3) — tested on Xteink X3
 pio run -e default -t upload
 
-# Xteink X4 Pro (ESP32-S3) — testing planned
+# Xteink X4 Pro (ESP32-S3) — tested on Xteink X4 Pro
 pio run -e x4pro -t upload
 ```
 
@@ -71,7 +71,7 @@ pio run -e x4pro -t upload
 | Target | Device | Testing Status |
 | --- | --- | --- |
 | `default` / `gh_release` | Xteink X3 & X4 (ESP32-C3) | **Tested on Xteink X3** (X4 untested) |
-| `x4pro` / `x4pro-gh_release` | Xteink X4 Pro (ESP32-S3) | Planned soon (currently untested) |
+| `x4pro` / `x4pro-gh_release` | Xteink X4 Pro (ESP32-S3) | **Tested on Xteink X4 Pro** |
 | `x4c` / `picco` / `sticky` / `papermono` / `metalio_eink4` / `eego_a4` / `onepage` | Other CrossPoint-supported boards | Untested (use at your own risk) |
 
 ## Building from Source
